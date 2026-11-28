@@ -35,6 +35,20 @@ if getattr(sys, "frozen", False):
     AGENT_DIR = os.path.dirname(sys.executable)
 else:
     AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _data_file(*names):
+    """随包 datas 资产定位。PyInstaller 6 onedir 的 exe 旁只有引导器,datas 全在
+    _internal(=sys._MEIPASS)——issue #6(skills 恒 0)同款坑:窗口图标与侧栏品牌图
+    只找 exe 目录,os.path.exists 静默失败,安装版图标回落 Tk 羽毛/emoji(2026-11-28
+    用户报告)。源码模式与缺失回落仍走 AGENT_DIR。"""
+    if getattr(sys, "_MEIPASS", ""):
+        p = os.path.join(sys._MEIPASS, *names)
+        if os.path.exists(p):
+            return p
+    return os.path.join(AGENT_DIR, *names)
+
+
 AGENT_PY  = os.path.join(AGENT_DIR, "ollama_agent.py")
 
 
@@ -643,7 +657,7 @@ class AgentGUI:
         root.title(f"{_t('鸣鸟 · 本地 AI 助手')} — {self.app_version()}")
         # 窗口图标(鸣鸟图形资产暂沿用,发布前重绘)
         try:
-            _ic = os.path.join(AGENT_DIR, "app.ico")
+            _ic = _data_file("app.ico")
             if os.path.exists(_ic):
                 root.iconbitmap(_ic)
         except Exception:
@@ -825,7 +839,7 @@ class AgentGUI:
         mw = None
         try:
             from PIL import Image, ImageTk
-            p = os.path.join(AGENT_DIR, "app.png")
+            p = _data_file("app.png")
             if os.path.exists(p):
                 _m = int(34 * S)
                 im = Image.open(p).convert("RGBA").resize((_m, _m), Image.LANCZOS)

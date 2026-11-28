@@ -57,6 +57,12 @@ def test_local_open_bypasses_proxy(monkeypatch):
     try:
         # conftest 默认把门控钉成 False(套件确定性);本测试要真实分支,显式打开
         monkeypatch.setattr(appconfig, "_proxies_active", lambda: True)
+        # no_proxy 是同一类机器态依赖(2026-11-28 实锤:本机 no_proxy 新增
+        # localhost,127.0.0.1 后 proxy_bypass 回 True,裸 urlopen 绕开毒化代理,
+        # "根因复现必须拒连"的断言翻车)。报告者的机器恰恰没有回环豁免——
+        # 这里 delenv 钉回该前提,复现才与机器无关。
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.delenv("NO_PROXY", raising=False)
         url = f"http://127.0.0.1:{port}/api/tags"
         # 毒化代理:绑一个立刻关闭监听的端口,连接必被拒(不依赖具体机器环境)
         sink = socket.socket()
@@ -86,6 +92,8 @@ def test_local_open_non_loopback_keeps_default(monkeypatch):
     sink_port = sink.getsockname()[1]
     sink.close()
     monkeypatch.setattr(appconfig, "_proxies_active", lambda: True)   # 验"有代理时"非回环仍走默认
+    monkeypatch.delenv("no_proxy", raising=False)   # 钉掉机器态豁免(见上)
+    monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{sink_port}")
     with pytest.raises(Exception):
         appconfig.local_open("http://192.168.1.5:1/", timeout=3)
