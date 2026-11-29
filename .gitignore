@@ -82,3 +82,6 @@ _academic_kit/
 _make_*.py
 _test_docs/
 _handoff/
+
+# 运行期产物:工具输出指针化落盘(v3.3.1 B1,用户工作目录内)
+.mingbird/

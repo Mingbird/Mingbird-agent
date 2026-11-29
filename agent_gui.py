@@ -722,7 +722,10 @@ class AgentGUI:
         # v1.7.0 采样三态:temp/think 为 None = 未设置 = 请求不带字段,用 ollama 默认。
         # prefver 标记:旧版(无标记)文件里的 temp=0.0 是隐藏默认值而非用户显式选择,
         # 一次性迁移为未设置;标记存在后,用户显式设置的 0 不再被抹掉。
-        d = {"theme": "minty-light", "ui_mode": "auto", "ctx": 65536, "temp": None,
+        # v3.3.1(A档):ctx 默认 0=自动——agent 侧内存账本按模型 KV 布局+可用
+        # 内存/显存定窗(32GB UMA 机 128K 不回退,8GB 卡自动降到安全档)。旧 prefs
+        # 文件里的显式数值原样保留,用户定案不被静默改写。
+        d = {"theme": "minty-light", "ui_mode": "auto", "ctx": 0, "temp": None,
              "num_predict": 2048, "sys_enable": False, "sys_text": "",
              "think": None, "prefver": 2, "stt_lang": "zh"}
         try:
@@ -3041,14 +3044,15 @@ class AgentGUI:
         r2a.pack(fill="x")
         lab(r2a, _t("上下文窗口")).pack(side="left")
         # v2.1.3:补 512K/1M 档;模型实际低于所选档位时由引擎侧截断/告警。
-        ctx = combo(r2a, [16384, 32768, 65536, 131072, 262144,
+        # v3.3.1(A档):首项"自动"=按内存账本定窗;旧文件里的显式数值档位原样保留。
+        ctx = combo(r2a, [_t("自动"), 16384, 32768, 65536, 131072, 262144,
                           524288, 1048576], 8)
         # v2.0.0 修复:tk values 读回是字符串,int 与 str 恒不等会把每次打开
-        # 的显示值重置成 32768。统一转 int 再比。
-        _ctx_vals = [int(v) for v in ctx["values"]]
+        # 的显示值重置成 32768。统一转 int 再比;"自动"以 0 为哨兵值。
+        _ctx_vals = [0] + [int(v) for v in ctx["values"] if str(v).lstrip("-").isdigit()]
         if prefs["ctx"] not in _ctx_vals:
-            prefs["ctx"] = 32768
-        ctx.set(prefs["ctx"])
+            prefs["ctx"] = 0
+        ctx.set(_t("自动") if prefs["ctx"] == 0 else prefs["ctx"])
         ctx.pack(side="left", padx=(px(8), px(20)))
         lab(r2a, _t("输出上限")).pack(side="left")
         np = combo(r2a, [512, 1024, 2048, 4096, 8192,
@@ -3162,7 +3166,8 @@ class AgentGUI:
                     # 手误输入不崩、不静默改语义:保留原设置并提示
                     prefs["temp"] = self.prefs.get("temp")
                     self.log_note(_t("温度输入无效,已保留原设置"))
-            prefs["ctx"] = int(ctx.get())
+            # "自动" → 0 哨兵(spawn 时不设 AGENT_CTX,agent 侧账本自决)
+            prefs["ctx"] = 0 if ctx.get() == _t("自动") else int(ctx.get())
             # 输出上限:"不限" → -1(ollama 无限生成);数字形态走 int
             _np_raw = np.get()
             prefs["num_predict"] = -1 if _np_raw in (_t("不限"), "Unlimited", "-1") else int(_np_raw)
@@ -3458,7 +3463,12 @@ class AgentGUI:
             env.pop("AGENT_THINK", None)
         else:
             env["AGENT_THINK"] = "1" if _tv else "0"
-        env["AGENT_CTX"] = str(self.prefs["ctx"])
+        # v3.3.1(A档):0=自动 → 不设 AGENT_CTX,agent 侧内存账本按模型+内存定窗;
+        # 显式数值照旧透传(用户定案优先)。
+        if self.prefs.get("ctx"):
+            env["AGENT_CTX"] = str(self.prefs["ctx"])
+        else:
+            env.pop("AGENT_CTX", None)
         _tp = self.prefs.get("temp")
         if _tp is None:
             env.pop("AGENT_TEMP", None)

@@ -233,6 +233,15 @@ def ensure_ollama(timeout=25):
     exe = _find_ollama_exe()
     env = dict(os.environ)
     env.update(appconfig.ollama_env())
+    # A档(2026-11-29):KV 生命周期默认——仅在本进程拉起 serve 时注入,
+    # 用户在任何配置层显式给过的值原样保留(setdefault 语义)。FA 是 KV 量化
+    # 的前置;q8_0 KV ≈ f16 一半内存(社区 4K-48K 实测多数模型无可测损失,
+    # q4_0 有真实质量风险不默认);NUM_PARALLEL 钉 1 防并发把 n_ctx 放大 N 倍
+    # 吃穿内存(Ollama FAQ)。接入外部 serve 时管不到别人的进程,客户端侧由
+    # _ctx_ledger 对账兜底。
+    for _k, _v in (("OLLAMA_FLASH_ATTENTION", "1"), ("OLLAMA_KV_CACHE_TYPE", "q8_0"),
+                   ("OLLAMA_NUM_PARALLEL", "1")):
+        env.setdefault(_k, _v)
     # 用户没在任何配置层指定模型目录时,带上 Ollama GUI 里设置的目录,
     # 避免 spawn 出的 serve 读默认目录、用户模型"消失"(issue #1)
     if "OLLAMA_MODELS" not in env:
@@ -2221,6 +2230,54 @@ def _normalize_tool_args(name, raw):
 _HARNESS_STATE = {"todo.json", ".agent_state.json"}
 
 def run_tool(name, args, workdir, crawl_state=None):
+    """源级 microcompact 出口(B1,2026-11-29 实跑迭代):所有工具结果统一过
+    _cap_tool_result——超预算输出在源头被摘录+指针化,模型永远不接收会撑爆
+    上下文的全量内容。实锤依据:4K 窗口 qwen3.5:4b 全量读 20KB 文件(≈6.6K
+    token)后当场失忆,幻觉出不存在的文件与行号、编造答案。"""
+    return _cap_tool_result(name, args if isinstance(args, dict) else {}, workdir,
+                            _run_tool_impl(name, args, workdir, crawl_state=crawl_state))
+
+
+def _ptr_head_tail(res, cap):
+    """预算内摘录:头 65% + 尾 35%(头=文件开头/表头,尾=摘要报错;中段收起)。"""
+    total_ch = max(int(cap * 2), 800)   # 保守折算:cap token ≈ 2×字符(CJK 最坏 2tok/字)
+    head_ch = int(total_ch * 0.65)
+    tail_ch = total_ch - head_ch
+    return res[:head_ch], ("\n…[中段已收起]…\n" + res[-tail_ch:]) if tail_ch else ""
+
+
+def _cap_tool_result(name, args, workdir, res):
+    """单个工具输出的窗口份额帽。read_file 指回原文件(分段重读/搜索两条出路,
+    不落盘副本——防小模型按'重读全文'行事二次撑爆);其余工具全文落盘
+    .mingbird/scratch/ 留指针;落盘失败退回截尾。短结果与预算内结果零改动。"""
+    try:
+        if not isinstance(res, str) or len(res) <= _PTR_MIN:
+            return res
+        cap = max(int(CTX_BUDGET * 0.30), 1500)   # bash slim 结果(~1.4K tok)可通行
+        est = _estimate_tokens(res)
+        if est <= cap:
+            return res
+        sl, el = args.get("start_line"), args.get("end_line")
+        if name == "read_file":
+            head, tail = _ptr_head_tail(res, cap)
+            hint = ("定位细节:①read_file 带 start_line/end_line 分段读;"
+                    "②run_bash 用 grep/python 一次完成搜索统计。")
+            if sl or el:
+                hint = "读取区间过大——请缩小区间分段读取。"
+            return (head + tail
+                    + f"\n…[本次读取共 {len(res)} 字符,超出上下文预算已收起中段。{hint}]")
+        rel = _pointerize_tool_output(res, name)
+        if rel:
+            head, tail = _ptr_head_tail(res, cap)
+            return (head + tail
+                    + f"\n…[输出共 {len(res)} 字符,全文已存到 {rel}——"
+                      f"read_file 可读;大文件用 run_bash grep 定位。]")
+        return res[-max(int(cap * 2), 2000):] + f"\n…[已截断,原 {len(res)} 字符]"
+    except Exception:
+        return res
+
+
+def _run_tool_impl(name, args, workdir, crawl_state=None):
     # harness 状态文件写保护:模型把 todo.json/.agent_state.json 当交付物覆写,
     # 会让计划面板/门禁/压缩回注全部失真(实测曾把整格炸成 error)。只拦这两个
     # 文件名——held-out 任务没有一格要求交付它们,真实产物不受影响。
@@ -3032,6 +3089,193 @@ def call_chat(model, messages, ctx=None, tools=None, stream=False, on_token=None
         return {"message": m, "prompt_eval_count": prompt_ev, "eval_count": eval_ev}
     return json.loads(appconfig.local_open(req, timeout=900).read())
 
+# ---------------- A档(2026-11-29):上下文-内存账本 ----------------
+# 背景:默认 131072 是 32GB UMA 机实测甜点(35B@128K 26 tok/s),但绝大多数本地
+# 用户的内存/显存远小于此——实测(本机 Vulkan 核显 UMA,size 差分法):qwen3.5:4b
+# @128K footprint≈8.1GB(权重2.7+KV增速39.7KiB/tok);gemma4:e2b 权重 6.2GB
+# +KV增速10.1KiB/tok(5:1 SWA 把 KV 钉死,稠密公式估 70KiB/tok 完全失效)。
+# 账本按 /api/show 的模型真实 KV 布局估占用:全注意力层给斜率(bytes/token),
+# 滑窗层给常数项;预算按运行形态取——CUDA=空闲显存(nvidia-smi),Vulkan/UMA=
+# 系统内存(size_vram=0 是后端不报数,不是没 GPU,KV 落共享内存)。
+# AUTO 档(AGENT_CTX 未显式设置)推荐安全窗口并回写;显式设置只对账+警告,
+# 不接管(用户定案不被静默改写)。校准:qwen 斜率公式 32KiB/tok vs 实测 39.7
+# (差=计算缓冲,×1.25 余量覆盖);gemma 斜率 14 vs 10.1(偏保守=推荐偏小,安全向)。
+
+_CTX_LADDER = [8192, 16384, 32768, 65536, 131072, 262144]
+# AUTO 地板 8192(2026-11-29 实跑实锤:4K 下出厂 prefill 估算已占 ~97%,L3 在
+# 第 0 轮就触发并反复摘要新鲜工具结果,模型从未读到摘录即幻觉——4K 物理不可用);
+# AUTO 封顶 131072:账本是安全降档机制,不越默认往上扩(扩窗走显式设置)。
+_CTX_LADDER_AUTO = [8192, 16384, 32768, 65536, 131072]
+_CTX_EXPLICIT = bool((os.environ.get("AGENT_CTX") or "").strip())
+_KV_MARGIN = 1.25          # 计算缓冲+分配器余量(qwen 实测/公式 = 1.24)
+_LEDGER_FIXED = 1 << 30    # 引擎/运行时固定开销 1GiB
+
+
+def _ollama_json(path, payload, timeout=600):
+    import urllib.request as _ur
+    req = _ur.Request(f"{appconfig.ollama_host()}{path}",
+                      data=json.dumps(payload).encode("utf-8"),
+                      headers={"Content-Type": "application/json"})
+    return json.loads(appconfig.local_open(req, timeout=timeout).read())
+
+
+def _kv_layout(mi):
+    """/api/show model_info → (斜率 bytes/token, SWA 常数 bytes) 或 None。
+    三种形态:①gemma4 式逐层 pattern(sliding_window_pattern True=滑窗层 +
+    key_length_swa + sliding_window);②qwen35 式逐层 head_count_kv 数组
+    (非 0=全注意力层;0 值层的窗口大小未暴露,常数按 0 计——只影响常数项,
+    斜率不受影响,偏小=推荐偏小,方向安全);③稠密标量。"""
+    arch = mi.get("general.architecture") or ""
+    layers = int(mi.get(f"{arch}.block_count") or 0)
+    if not arch or not layers:
+        return None
+    per_kv = 4   # K+V 两份 × fp16 两字节
+    klen = mi.get(f"{arch}.attention.key_length")
+    hkv = mi.get(f"{arch}.attention.head_count_kv", 0)
+    if not klen:
+        heads = mi.get(f"{arch}.attention.head_count") or 1
+        klen = (mi.get(f"{arch}.embedding_length") or 0) // max(int(heads), 1)
+        if not klen:
+            return None
+    if isinstance(hkv, list):
+        return int(per_kv * klen * sum(int(h) for h in hkv)), 0
+    heads = int(hkv or 1)
+    pattern = mi.get(f"{arch}.attention.sliding_window_pattern")
+    if isinstance(pattern, list):
+        window = int(mi.get(f"{arch}.attention.sliding_window") or 0)
+        klen_swa = mi.get(f"{arch}.attention.key_length_swa") or klen
+        n_full = sum(1 for p in pattern if not p)
+        n_swa = layers - n_full
+        slope = n_full * per_kv * heads * klen
+        swa = (n_swa * per_kv * heads * klen_swa * window) if window else 0
+        return int(slope), int(swa)
+    return int(layers * per_kv * heads * klen), 0
+
+
+def _kv_est_bytes(mi, ctx):
+    lay = _kv_layout(mi)
+    if lay is None:
+        return None
+    slope, swa = lay
+    return int(slope * ctx + swa)
+
+
+def _mem_budget_bytes():
+    """(可用预算 bytes, 来源标签) 或 (None, 原因)。CUDA: nvidia-smi 空闲显存;
+    其余(Vulkan/UMA/CPU):系统内存可用量。"""
+    import shutil as _sh
+    _nsmi = _sh.which("nvidia-smi")
+    if _nsmi:
+        try:
+            out = subprocess.run([_nsmi, "--query-gpu=memory.free",
+                                  "--format=csv,noheader,nounits"],
+                                 capture_output=True, timeout=5, creationflags=NOWIN)
+            free_mb = max(int(out.stdout.decode(errors="replace").strip().splitlines()[0]), 0)
+            if free_mb > 0:
+                return free_mb * 2 ** 20, "VRAM"
+        except Exception:
+            pass
+    try:
+        if os.name == "nt":
+            import ctypes
+            class _MEM(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = _MEM(); st.dwLength = ctypes.sizeof(_MEM)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            return int(st.ullAvailPhys), "RAM(UMA)"
+        return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")), "RAM"
+    except Exception as e:
+        return None, f"不可测({type(e).__name__})"
+
+
+def _weights_bytes(model, mi):
+    """权重驻留量:优先解析本地 GGUF manifest(文件大小≈驻留,零加载);
+    失败 → 微载探测(num_ctx=2048、keep_alive=0 即卸,size−KV_est(2048))。"""
+    try:
+        mdir = (os.environ.get("OLLAMA_MODELS")
+                or appconfig.ollama_env().get("OLLAMA_MODELS")
+                or os.path.expanduser("~/.ollama/models"))
+        base, _, tag = model.partition(":")
+        tag = tag or "latest"
+        if "/" in base:
+            cand = os.path.join(mdir, "manifests", base, tag)
+        else:
+            cand = os.path.join(mdir, "manifests", "registry.ollama.ai", "library", base, tag)
+        if os.path.exists(cand):
+            m = json.load(open(cand, encoding="utf-8"))
+            # mediaType 是 application/vnd.ollama.image.model(不是 ...gguf 后缀);
+            # config 层(container.image.v1+json)几 KB,排除之。
+            total = sum(int(l.get("size", 0)) for l in m.get("layers", [])
+                        if "image.model" in str(l.get("mediaType", "")))
+            if total > 0:
+                return int(total), "manifest"
+    except Exception:
+        pass
+    try:   # 探测兜底:微载读 /api/ps(keep_alive 给 1m 窗口,读完成功卸载)
+        _ollama_json("/api/chat", {"model": model,
+                                   "messages": [{"role": "user", "content": "hi"}],
+                                   "stream": False, "keep_alive": "1m",
+                                   "options": {"num_ctx": 2048, "num_predict": 1}})
+        for m in _ollama_json("/api/ps", {}).get("models", []):
+            if model in (m.get("model"), m.get("name")):
+                kv = _kv_est_bytes(mi, 2048) or 0
+                w = int(m.get("size", 0)) - kv
+                _ollama_json("/api/chat", {"model": model,
+                                           "messages": [{"role": "user", "content": "hi"}],
+                                           "stream": False, "keep_alive": 0,
+                                           "options": {"num_predict": 1}})
+                return w, "probe"
+    except Exception:
+        pass
+    return None, "unavailable"
+
+
+def _ctx_ledger(model):
+    """A档账本入口。AUTO 档(AGENT_CTX 未显式设置):推荐安全窗口,改写
+    CTX_BUDGET 并回写 os.environ["AGENT_CTX"](并行子代理经 dict(os.environ)
+    继承解析值,不再各自重复探测);显式设置:只对账+警告,不接管。任何失败
+    静默跳过(保持默认行为,账本绝不把会话搞挂)。子代理沙箱直接跳过。"""
+    if os.environ.get("AGENT_CHILD_SANDBOX") == "1":
+        return
+    try:
+        mi = _ollama_json("/api/show", {"model": model}).get("model_info", {})
+        if not mi or _kv_layout(mi) is None:
+            return   # 非标模型/OpenAI 兼容引擎:不评估,零行为变化
+        weights, wsrc = _weights_bytes(model, mi)
+        budget, bsrc = _mem_budget_bytes()
+        if weights is None or budget is None:
+            return
+
+        def _need(ctx):
+            return weights + int((_kv_est_bytes(mi, ctx) or 0) * _KV_MARGIN) + _LEDGER_FIXED
+
+        rec = _CTX_LADDER_AUTO[0]        # 全不满足 → 地板档兜底+靠警告提示
+        for c in _CTX_LADDER_AUTO:       # 升序,取最后一个满足预算的档(地板 8K/封顶 128K)
+            if _need(c) <= budget * 0.85:
+                rec = c
+        cur = CTX_BUDGET
+        if _CTX_EXPLICIT:
+            if _need(cur) > budget * 0.85:
+                print(f"[ctx-ledger] ⚠️ 显式窗口 {cur} 需 ~{_need(cur)/2**30:.1f}GB"
+                      f"(权重{weights/2**30:.1f}+KV×{_KV_MARGIN}+1G),{bsrc} 可用 "
+                      f"{budget/2**30:.1f}GB —— 有撑死风险,建议 {rec}", flush=True)
+            else:
+                print(f"[ctx-ledger] 显式窗口 {cur} 对账通过({bsrc} 可用 {budget/2**30:.1f}GB)", flush=True)
+            return
+        if rec != cur:
+            globals()["CTX_BUDGET"] = rec
+            os.environ["AGENT_CTX"] = str(rec)
+            print(f"[ctx-ledger] AUTO: {model} 权重~{weights/2**30:.1f}GB({wsrc}) "
+                  f"{bsrc} 可用 {budget/2**30:.1f}GB → 窗口 {cur}→{rec}", flush=True)
+        else:
+            print(f"[ctx-ledger] AUTO: {model} 维持 {cur}({bsrc} 可用 {budget/2**30:.1f}GB)", flush=True)
+    except Exception as e:
+        print(f"[ctx-ledger] 跳过: {type(e).__name__} {str(e)[:80]}", flush=True)
+
 # ---------------- 上下文事前估算 ----------------
 def _estimate_tokens(text):
     """粗略估算文本 token 数。
@@ -3089,6 +3333,75 @@ def _summary_text(to_zip):
     return _cap_summary_text("\n".join(
         f"[{m.get('role')}]: {str(m.get('content',''))[:400]}" for m in to_zip))
 
+# ---------------- B1/B2(2026-11-29):压缩可逆化 + 结构化摘要 ----------------
+# 调研收敛结论的落点:①"留一个可重取的指针,内容就可以丢"(Manus)——旧工具输出
+# 全文落盘 .mingbird/scratch/,上下文只留 摘录+指针,模型用 read_file 回捞;
+# 此前的 L1 是 120 字符盲截断,信息焚毁不可逆。②摘要有损→近期轮次保持原文
+# (keep-tail,OpenCode 同思路),摘要改固定五段 checklist(Claude Code 9 段的
+# 小模型适配版:防漏桶+Pending 只许摘抄防编造)。
+
+_KEEP_TAIL_TOK_L2 = 1200   # L2 保留的近期原文 token 预算
+_KEEP_TAIL_TOK_L3 = 800    # L3 更激进的保留预算
+_PTR_MIN = 240             # 工具输出超过此字符数才落盘留指针(短的直接截断即可)
+_COMPACT_PROMPT = ("用中文压缩以下 agent 对话,输出固定五段、每段一行、总长≤350字:\n"
+                   "目标:<用户原始要求,尽量原话>\n"
+                   "已决定:<关键决定与参数>\n"
+                   "产物:<已写出的文件与状态>\n"
+                   "教训:<报错与修复方式,避免重复犯错>\n"
+                   "待办:<未完成事项与下一步>")
+_SCRATCH_SEQ = 0
+
+
+def _tool_call_before(messages, idx):
+    """idx 处 tool 消息对应的 (工具名, 参数 dict)(向前找携带该 tool_call_id
+    的 assistant)。找不到 → ("tool", {})。"""
+    tid = messages[idx].get("tool_call_id") if isinstance(messages[idx], dict) else None
+    for j in range(idx - 1, -1, -1):
+        for tc in (messages[j].get("tool_calls") or []):
+            if tid and tc.get("id") == tid:
+                fn = tc.get("function", {}) or {}
+                try:
+                    args = fn.get("arguments") or {}
+                    if isinstance(args, str):
+                        args = json.loads(args)
+                except Exception:
+                    args = {}
+                return str(fn.get("name", "")) or "tool", args if isinstance(args, dict) else {}
+    return "tool", {}
+
+
+def _pointerize_tool_output(content, source="tool"):
+    """全文落盘 .mingbird/scratch/,返回相对路径;写盘失败返回 None
+    (调用方退回原截断行为,压缩不因指针失败而失败)。"""
+    global _SCRATCH_SEQ
+    try:
+        base = _TASK_WORKDIR or os.getcwd()
+        d = os.path.join(base, ".mingbird", "scratch")
+        os.makedirs(d, exist_ok=True)
+        _SCRATCH_SEQ += 1
+        safe = "".join(ch if ch.isalnum() else "_" for ch in source)[:24] or "tool"
+        p = os.path.join(d, f"out_{_SCRATCH_SEQ:04d}_{safe}.txt")
+        with open(p, "w", encoding="utf-8", errors="replace") as f:
+            f.write(content)
+        return os.path.relpath(p, base)
+    except Exception:
+        return None
+
+
+def _tail_by_tokens(messages, budget_tok, min_keep):
+    """从尾部按 token 预算保留原文轮次;至少 min_keep 条,至多留到还剩
+    head+1 条(to_zip 不为空,否则压缩无意义)。"""
+    total = 0
+    k = 0
+    for m in reversed(messages[1:]):
+        total += _estimate_tokens(str(m.get("content", "")))
+        k += 1
+        if k >= min_keep and total >= budget_tok:
+            break
+    k = min(k, len(messages) - 2)   # 至少给 to_zip 留 1 条
+    return messages[-k:]
+
+
 def compact_history(model, messages, level=3, todo_text=None, files_text=None):
     """分层压缩上下文(符合 context-rot 经验:本地模型 ~60% 就开始退化,应分级提前压缩)。
 
@@ -3108,28 +3421,47 @@ def compact_history(model, messages, level=3, todo_text=None, files_text=None):
     if len(messages) <= 4: return messages
     head = messages[0]
     if level <= 1:
-        # level 1:只精简旧 tool 输出(截断长结果),保留所有角色结构
-        _MAX_TOOL = 120   # 旧 tool 消息只留前 120 字符
+        # level 1(B1 指针化):旧 tool 长输出全文落盘+指针,短的仍原地截断;
+        # 最近 4 条(两轮工具往返)保持原文——刚发生的内容模型可能还要引用。
+        _MAX_TOOL = 120   # 上下文内摘录长度
         out = [head]
-        keep_tail = messages[-2:]   # 保留最近 2 条(通常是刚发生的 tool+assistant)
         for i, m in enumerate(messages[1:], 1):
             m = dict(m)
-            is_recent = i >= len(messages) - 2   # 按下标判"最近",dict 拷贝后 identity 必 False
-            if m.get("role") == "tool" and not is_recent:   # 旧 tool 结果截断
+            is_recent = i >= len(messages) - 4   # 按下标判"最近",dict 拷贝后 identity 必 False
+            if m.get("role") == "tool" and not is_recent:   # 旧 tool 结果处理
                 c = str(m.get("content", ""))
-                if len(c) > _MAX_TOOL:
+                if len(c) > _PTR_MIN:
+                    tname, targs = _tool_call_before(messages, i)
+                    if tname == "read_file" and targs.get("path"):
+                        # 源文件仍在工作目录:指针指向原文件的分段重读,不落盘副本
+                        # (小模型按"重读全文"行事会再次撑爆窗口,必须给分段/搜索
+                        # 两条明确出路——与爬行守卫的话术同一模式)
+                        m["content"] = (c[:_MAX_TOOL]
+                            + f"\n…[已读取 {targs['path']} 全文(共 {len(c)} 字符),上下文空间有限已收起原文。"
+                              f"需要定位细节时:①read_file 带 start_line/end_line 分段重读该文件;"
+                              f"②或 run_bash 用 grep/python 一次完成搜索统计。]")
+                    else:
+                        rel = _pointerize_tool_output(c, tname)
+                        if rel:
+                            m["content"] = (c[:_MAX_TOOL]
+                                            + f"\n…[本工具输出共 {len(c)} 字符,全文已存到 {rel}。"
+                                              f"需要细节时先 read_file 该文件;大文件请用 run_bash grep 定位。]")
+                        else:
+                            m["content"] = c[:_MAX_TOOL] + f"…(已截断,原 {len(c)} 字符)"
+                elif len(c) > _MAX_TOOL:
                     m["content"] = c[:_MAX_TOOL] + f"…(已截断,原 {len(c)} 字符)"
             out.append(m)
-        print(f"[上下文压缩 L1: 截断旧工具输出]", flush=True)
+        print(f"[上下文压缩 L1: 旧工具输出指针化/截断]", flush=True)
         return out
     if level <= 2:
-        # level 2:摘要更早的轮次,保留 system + 最近 5 条
+        # level 2:摘要更早的轮次,保留 system + token 预算内的近期原文(B2 keep-tail)
         if len(messages) <= 6: return messages
-        tail = messages[-5:]; to_zip = messages[1:-5]
+        tail = _tail_by_tokens(messages, _KEEP_TAIL_TOK_L2, 3)
+        to_zip = messages[1:-len(tail)]
         if not to_zip: return messages
         text = _summary_text(to_zip)
         try:
-            req = [{"role":"system","content":"用中文压缩成 ≤150 字摘要,保留目标、关键文件名、已做决定、错误和未完成事项,丢弃旧日志与已读全文。"},
+            req = [{"role":"system","content":_COMPACT_PROMPT},
                    {"role":"user","content": text}]
             r = call_chat(model, req, tools=[])   # 不另设 num_ctx:骑主循环同 ctx 的
             # resident runner——ollama 按 (模型,options) 起 runner,ctx 不同=再载一份模型
@@ -3150,12 +3482,14 @@ def compact_history(model, messages, level=3, todo_text=None, files_text=None):
             # 上下文确实下降、可续跑(Paper B 611 格实锤:压完还是原样=长会话无声爆死)。
             print("[上下文压缩 L2 失败,退回 L1 机械截断兜底]", flush=True)
             return compact_history(model, messages, level=1)
-    # level 3(原有行为):全量摘要 + 重建工作集
+    # level 3(最重):全量摘要 + 重建工作集(keep-tail 预算更紧)
     if len(messages) <= 4: return messages
-    tail = messages[-3:]; to_zip = messages[1:-3]
+    tail = _tail_by_tokens(messages, _KEEP_TAIL_TOK_L3, 2)
+    to_zip = messages[1:-len(tail)]
+    if not to_zip: return messages
     text = _summary_text(to_zip)
     try:
-        req = [{"role":"system","content":"用中文把下面这段 agent 对话压缩成 ≤150 字摘要,保留关键文件名、代码决策、错误信息和未完成事项。"},
+        req = [{"role":"system","content":_COMPACT_PROMPT},
                {"role":"user","content": text}]
         r = call_chat(model, req, tools=[])   # 同 L2:不另设 num_ctx,避免第二个 runner
         summary = r.get("message",{}).get("content","") or "(summary failed)"
@@ -3369,6 +3703,7 @@ def main():
     if interactive:
         model = args[0]; workdir = os.path.abspath(args[args.index("--chat")+1])
         os.chdir(workdir)
+        _ctx_ledger(model)   # A档:AUTO 档按内存账本定窗/显式档对账(失败静默)
         msgs = load_session(session) or [{"role":"system","content":system_prompt()}]
         print("[交互模式] 输入 exit 退出。", flush=True)
         while True:
@@ -3392,6 +3727,7 @@ def main():
         # 并行派发的子进程:安装子 agent 安全模型(权限严格小于主 agent,default-deny)
         if os.environ.get("AGENT_CHILD_SANDBOX") == "1":
             install_child_mode(workdir)
+        _ctx_ledger(model)   # A档:AUTO 档按内存账本定窗/显式档对账(子代理跳过,失败静默)
         task = read_text(taskfile)
         # 任务指令语言:动态行注入(检测不出=空串,什么都不加);AGENT_LANG=en 时
         # _lang_line 返回空,显式英文契约优先。与工作目录同一模式:不进出厂钉。

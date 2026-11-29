@@ -82,30 +82,75 @@ class TestBatchTools:
 # ---------------- context compaction ----------------
 class TestCompactHistory:
     def _msgs(self):
+        # v3.3.1 B2 keep-tail:tail 按 token 预算保留原文——fixture 内容加长到
+        # 真实量级,否则 tiny 消息全被 tail 吞掉、L3 无从压缩(行为正确,fixture 失真)
         return [
             {"role": "system", "content": "sys"},
-            {"role": "user", "content": "task"},
-            {"role": "assistant", "content": "plan"},
+            {"role": "user", "content": "task " * 150},
+            {"role": "assistant", "content": "plan " * 150},
             {"role": "tool", "content": "x" * 500},
-            {"role": "assistant", "content": "done"},
-            {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "done " * 150},
+            {"role": "user", "content": "next " * 150},
         ]
 
-    def test_l1_truncates_old_tool_output(self):
-        out = A.compact_history("m", self._msgs(), level=1)
-        tool = [m for m in out if m.get("role") == "tool"][0]
-        assert "已截断" in tool["content"]
+    def test_l1_pointers_old_long_tool_output(self, tmp_path, monkeypatch):
+        """B1:旧工具长输出全文落盘 .mingbird/scratch/ + 指针(read_file 可回捞),
+        不再焚毁;铁律:system/user 消息永不触碰。"""
+        monkeypatch.setattr(A, "_TASK_WORKDIR", str(tmp_path))
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task " * 150},
+            {"role": "tool", "content": "x" * 500},   # 旧·长 → 落盘+指针
+            {"role": "tool", "content": "y" * 200},   # 旧·中(≤240) → 原地截断
+            {"role": "assistant", "content": "a"},
+            {"role": "tool", "content": "z" * 50},    # 近期·短 → 原样
+            {"role": "assistant", "content": "b"},
+            {"role": "tool", "content": "w" * 500},   # 近期·长 → 原样(keep-tail 4)
+            {"role": "assistant", "content": "c"},
+        ]
+        out = A.compact_history("m", msgs, level=1)
+        assert len(out) == len(msgs)   # L1 只改写不删条
+        old_long = out[2]
+        assert "全文已存到" in old_long["content"] and "read_file" in old_long["content"]
+        rel = old_long["content"].split("全文已存到 ")[1].split("。")[0]
+        f = tmp_path / rel
+        assert f.exists() and f.read_text(encoding="utf-8") == "x" * 500
+        old_mid = out[3]
+        assert "已截断" in old_mid["content"] and "全文已存到" not in old_mid["content"]
+        assert out[5]["content"] == "z" * 50           # 近期短:原样
+        assert out[7]["content"] == "w" * 500          # 近期长:原样
+        assert out[0]["content"] == "sys"              # system 不触碰
+        assert out[1]["content"] == "task " * 150      # user 不触碰(字节原样铁律)
 
     def test_l1_keeps_recent_tool_output(self):
-        # 最近 2 条(刚发生的 tool 结果与回应)不截断 —— 设计意图,回归钉死
+        # 最近 4 条(刚发生的工具往返)不指针化/截断 —— 设计意图,回归钉死
         msgs = self._msgs() + [
             {"role": "tool", "content": "y" * 500},
             {"role": "assistant", "content": "all done"},
         ]
         out = A.compact_history("m", msgs, level=1)
         tools = [m for m in out if m.get("role") == "tool"]
-        assert "已截断" in tools[0]["content"]
-        assert "已截断" not in tools[1]["content"]
+        assert "全文已存到" in tools[0]["content"]     # 旧·长 → 指针化
+        assert "全文已存到" not in tools[1]["content"] # 近期 → 原文保留
+
+    def test_l1_pointer_fallback_truncates(self, tmp_path, monkeypatch):
+        """落盘失败(目录不可建)退回原截断行为:压缩不因指针失败而失败。"""
+        monkeypatch.setattr(A, "_TASK_WORKDIR", str(tmp_path))
+        real_makedirs = os.makedirs
+
+        def boom(path, *a, **k):
+            if ".mingbird" in str(path):
+                raise OSError("denied")
+            return real_makedirs(path, *a, **k)
+
+        monkeypatch.setattr(A.os, "makedirs", boom)
+        msgs = self._msgs() + [
+            {"role": "tool", "content": "y" * 500},
+            {"role": "assistant", "content": "all done"},
+        ]
+        out = A.compact_history("m", msgs, level=1)
+        tools = [m for m in out if m.get("role") == "tool"]
+        assert "已截断" in tools[0]["content"] and "全文已存到" not in tools[0]["content"]
 
     def test_l3_produces_summary(self, monkeypatch):
         # L3 calls the model to summarize: mock call_chat (no ollama in CI)

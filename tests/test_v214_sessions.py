@@ -129,8 +129,10 @@ def test_save_session_flushes_transcript(tl_state, tmp_path, monkeypatch):
 def test_compact_history_marks_flag(monkeypatch, tl_state):
     monkeypatch.setattr(A, "call_chat",
                         lambda *a, **k: {"message": {"content": "摘要内容"}})
+    # v3.3.1 keep-tail 按 token 预算保留原文:消息加长到真实量级,tail 才不会
+    # 把全部消息吞掉(否则 to_zip 为空、L3 原样返回,钉子失真)
     msgs = [{"role": "system", "content": "S"}] + \
-           [{"role": "user", "content": f"u{i}"} for i in range(5)]
+           [{"role": "user", "content": f"u{i} " * 150} for i in range(8)]
     out = A.compact_history("m", msgs, level=3)
     assert len(out) < len(msgs)
     assert A._TL_COMPACTED is True

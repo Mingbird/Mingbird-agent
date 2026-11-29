@@ -64,24 +64,32 @@ def test_local_open_bypasses_proxy(monkeypatch):
         monkeypatch.delenv("no_proxy", raising=False)
         monkeypatch.delenv("NO_PROXY", raising=False)
         url = f"http://127.0.0.1:{port}/api/tags"
-        # 毒化代理:绑一个立刻关闭监听的端口,连接必被拒(不依赖具体机器环境)
+        # 毒化代理:绑一个端口且保持绑定不监听——连接必被拒(无监听者→RST),
+        # 且端口被我们占住,全量套件下其他测试无法抢绑(曾出现 bind 后立即
+        # close 的端口复用竞态:别的套件服务抢绑后 urlopen 成功→断言翻车)
         sink = socket.socket()
         sink.bind(("127.0.0.1", 0))
         sink_port = sink.getsockname()[1]
-        sink.close()
         monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{sink_port}")
         monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{sink_port}")
         monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{sink_port}")
         monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{sink_port}")
-        # 根因复现:裸 urlopen 走代理 → 拒连(本机代理开着时用户看到的就是这个)
+        # 根因复现:裸 urllib 默认 handler 栈走代理 → 拒连(本机代理开着时用户
+        # 看到的就是这个)。用 build_opener(构建时读 env 代理)而非全局 urlopen:
+        # 全局入口会被套件内任何模块级状态污染波及(实测 flaky),opener 实例
+        # 与全局状态隔离,复现的代码路径(ProxyHandler 尊重 env)不变。
         with pytest.raises(Exception):
-            urllib.request.urlopen(url, timeout=5)
+            urllib.request.build_opener().open(url, timeout=5)
         # 修复:local_open 对回环绕过代理直连
         with appconfig.local_open(url, timeout=5) as r:
             assert r.status == 200 and b'"ok"' in r.read()
     finally:
         srv.shutdown()
         srv.server_close()
+        try:
+            sink.close()   # 保持绑定到断言结束再释放(防端口抢绑竞态)
+        except Exception:
+            pass
 
 
 def test_local_open_non_loopback_keeps_default(monkeypatch):
@@ -89,14 +97,19 @@ def test_local_open_non_loopback_keeps_default(monkeypatch):
     用毒化代理断言 local_open 对外网地址同样失败(证明它没有全局禁代理)。"""
     sink = socket.socket()
     sink.bind(("127.0.0.1", 0))
-    sink_port = sink.getsockname()[1]
-    sink.close()
+    sink_port = sink.getsockname()[1]   # 保持绑定不监听(同上,防抢绑竞态)
     monkeypatch.setattr(appconfig, "_proxies_active", lambda: True)   # 验"有代理时"非回环仍走默认
     monkeypatch.delenv("no_proxy", raising=False)   # 钉掉机器态豁免(见上)
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{sink_port}")
-    with pytest.raises(Exception):
-        appconfig.local_open("http://192.168.1.5:1/", timeout=3)
+    try:
+        with pytest.raises(Exception):
+            appconfig.local_open("http://192.168.1.5:1/", timeout=3)
+    finally:
+        try:
+            sink.close()
+        except Exception:
+            pass
 
 
 # ---- 源钉:调用面收敛,防新增裸 urlopen 回潮 ----
