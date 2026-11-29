@@ -1,5 +1,23 @@
 # Changelog
 
+## v3.3.1 (2026-11-29)
+
+Context-engineering release — the main line for "local small models don't have the memory for a big context": **a VRAM ledger that picks the window, pointerized tool output, and structured compaction**. Tests: **763 green** (736 + 27 new, double-run verified).
+
+### ✨ Added
+- **Context-window VRAM ledger (AUTO)**: reads the model's real KV layout from `/api/show` (per-layer patterns for hybrid-SWA architectures — the dense formula is 7x off on gemma4, paper math is not trustworthy; calibrated on this machine: qwen3.5:4b KV 39.7 KiB/token, gemma4:e2b 10.1 KiB/token) and takes the budget from the runtime shape (CUDA = free VRAM via nvidia-smi; Vulkan/UMA = system RAM — size_vram=0 means the backend doesn't report, not that there is no GPU). AUTO picks a safe window: **floor 8192** (at 4K the factory prefill estimate alone is ~97% and the compaction ladder kept summarizing fresh tool results before the model ever read them — hallucinations; 4K is physically unusable), **ceiling 131072 — never above the default** (the ledger is a safety-downgrade mechanism; enlarging is an explicit choice). An explicit AGENT_CTX only gets an audit + warning, never overridden. The GUI gains an "auto" preference (default for new installs; existing prefs files untouched).
+- **KV lifecycle defaults when spawning Ollama**: `OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=q8_0` (measured 38% KV saving at 32K on Vulkan UMA via size deltas; q4_0 has real quality risk and stays off) + `OLLAMA_NUM_PARALLEL=1` (parallelism inflates n_ctx N-fold); values the user set in any config layer win (setdefault). Needs Ollama ≥0.12.5 (KV-quant mid-run stall fix).
+- **Pointerized tool output (L1 fallback + source-level microcompact)**: compaction no longer destroys old tool output at 120 chars — full content lands in the workdir's `.mingbird/scratch/` with a pointer the model can re-read via read_file; read_file output points back at the **source file** (two explicit paths: ranged re-read / scripted search — no copy, so a small model can't re-ingest the whole file and blow up again); `run_tool` exit caps every tool result at ~30% of the window (head 65% + tail 35% excerpt + guidance) — the model never receives a full dump that would overflow the context. L1 keep-tail widened from 2 to 4 messages.
+- **Structured compaction summaries**: L2/L3 summaries go from "one ≤150-char paragraph" to a fixed five-section checklist (goal / decided / artifacts / lessons / next — the 2B-model adaptation of Claude Code's nine sections; the next-step section may only quote, to stop small models inventing tasks); keep-tail reserves recent raw turns by token budget (L2 1200 / L3 800) instead of fixed counts.
+
+### 🔧 Fixed
+- Fixed the class of "default config doesn't run on small-VRAM machines": the 131072 default window overflows an 8 GB card outright (qwen3.5:4b@128K footprint ≈ 8.1 GB measured); with AUTO the 8 GB card lands at 8–16K and a 32 GB UMA box keeps 128K.
+- Machine-state dependence removed from the suite: the loopback-proxy reproduction is now hermetic (build_opener instances isolate global-state pollution; the sink stays bound to prevent port-rebind races — both were real suite flakes); compaction tests pin scratch writes to tmp_path (they wrote scratch into the repo cwd — confirmed pollution).
+
+### 🧱 Engineering
+- 763 green, double-run; 27 new pins (KV-layout formulas ×3 shapes / AUTO pick & ceiling / explicit-never-overridden / child-sandbox skip / L1 pointerization replay / source cap ×4 scenarios / five-section prompt pin / GUI auto wiring).
+- Decisive experiment on file (90KB deep-needle file @8K, old/new × two models): qwen3.5:4b passes in both arms (the model's own tool competence); gemma4:e2b fails in both (2B floor) — but the new-code arm at least performs real retrieval while the old arm hallucinated outright (claimed a color for a record it never saw). The harness margin shows on weaker models and tighter windows, consistent with the ladder paper's "harness effect = progress effect".
+
 ## v3.1.12 (2026-11-19)
 
 Proxy isolation fix — from issue #7 (Win11 with a system proxy): with a system proxy on (Clash/v2rayN etc.), every local-inference request (liveness probe, model list, chat) got swallowed by the proxy — a running Ollama was still reported as "not started" while netstat showed the listener. Tests: **730 green** (726 + 4 new).
