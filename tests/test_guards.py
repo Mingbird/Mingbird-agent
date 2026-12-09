@@ -670,9 +670,12 @@ def test_model_can_think_probe_failure_is_none(oa, monkeypatch):
 
 
 def test_think_suppression_payload(oa, monkeypatch):
-    """用户显式关思考(THINK=False) → 请求体带顶层 think=false(options 不含)。
+    """用户显式关思考 → 请求体带顶层 think=false(options 不含)。
     v1.7.0 语义变更:think 下发只由用户显式选择决定,不再按模型能力默认抑制
-    (旧版"默认关思考"是隐藏特殊性);能力探测仅作诊断,不参与载荷构造。"""
+    (旧版"默认关思考"是隐藏特殊性);能力探测仅作诊断,不参与载荷构造。
+    v3.3.2:三态 False → 五档 "off"(同线语义:顶层 think=false);引擎门禁
+    钉死干净本地配置——本机 config.json 2026-12-08 起 cloud=enabled,不钉
+    则 call_chat 走云端分支,套件结果取决于跑测试的机器。"""
     captured = {}
 
     class FakeResp:
@@ -685,8 +688,9 @@ def test_think_suppression_payload(oa, monkeypatch):
         captured["body"] = req.data
         return FakeResp(b'{"message":{"role":"assistant","content":"ok"},"done_reason":"stop"}')
 
+    monkeypatch.setattr(oa.appconfig, "_cache", {"local_backend": {"type": "ollama"}})
     monkeypatch.setattr(oa.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(oa, "THINK", False)
+    monkeypatch.setattr(oa, "THINK", "off")
     r = oa.call_chat("test:m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[])
     payload = __import__("json").loads(captured["body"])
     assert payload.get("think") is False

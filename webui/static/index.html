@@ -310,10 +310,12 @@ textarea.sys{width:100%;min-height:120px;font:12px/1.55 var(--mono);resize:verti
         <span class="note" data-i18n="np_note">-1 = 不限（桌面端）</span></div>
       <div class="frow"><label data-i18n="think_l">思考</label>
         <select id="p-think">
-          <option value="" data-i18n="think_def">默认</option>
-          <option value="1" data-i18n="think_on">开</option>
-          <option value="0" data-i18n="think_off">关</option></select>
-        <span class="note" data-i18n="think_note">默认 = 由模型决定</span></div>
+          <option value="default" data-i18n="think_def">默认</option>
+          <option value="off" data-i18n="think_off">关</option>
+          <option value="low" data-i18n="think_low">低</option>
+          <option value="medium" data-i18n="think_med">中</option>
+          <option value="high" data-i18n="think_high">高</option></select>
+        <span class="note" data-i18n="think_note">默认 = 跟随模型/服务端</span></div>
     </div>
     <div class="section" data-i18n="cloud_api">云端 API（可选）</div>
     <div class="card">
@@ -370,7 +372,8 @@ textarea.sys{width:100%;min-height:120px;font:12px/1.55 var(--mono);resize:verti
 const I18N = {
   zh: {brand:"鸣鸟", newchat:"新对话", search:"搜索对话", settings:"设置", about:"关于",
        tagline:"本地优先 · 小模型优先", model:"模型", thinking:"思考",
-       think_def:"默认", think_on:"开", think_off:"关", plan:"计划", live:"实时",
+       think_def:"默认", think_off:"关", think_low:"低", think_med:"中", think_high:"高",
+       plan:"计划", live:"实时",
        resume:"续跑", send:"发送", stop:"停止", placeholder:"输入任务或对话…(Enter 发送 · Shift+Enter 换行)", newline:"换行",
        you:"你", assistant:"鸣鸟", welcome:"有什么可以帮你？",
        welcome_sub:"本地优先 · 小模型优先 · 数据不出本机",
@@ -380,7 +383,7 @@ const I18N = {
        gen:"生成参数", ctx_l:"上下文窗口", temp_l:"温度", np_l:"输出上限",
        think_l:"思考", sys_l:"系统提示", sys_enable:"启用自定义系统提示（替代内置）",
        ctx_note:"小模型：越大越占内存", temp_note:"留空 = 用 Ollama 默认",
-       np_note:"-1 = 不限（桌面端）", think_note:"默认 = 由模型决定",
+       np_note:"-1 = 不限（桌面端）", think_note:"默认 = 跟随模型/服务端",
        prefs_note:"与桌面版共用设置，下一个任务生效。", save:"保存", cancel:"取消",
        close:"关闭", about_line1:"本地优先、小模型优先的 AI agent。数据不出本机。",
        deny:"拒绝", allow_all:"允许全部（本轮）", allow_once:"允许一次",
@@ -394,7 +397,8 @@ const I18N = {
        cloud_incomplete:"请先在设置里填写云端端点与模型名"},
   en: {brand:"Mingbird", newchat:"New chat", search:"Search chats", settings:"Settings",
        about:"About", tagline:"Local-first · small-model-first", model:"Model",
-       thinking:"Thinking", think_def:"default", think_on:"on", think_off:"off",
+       thinking:"Thinking", think_def:"default", think_off:"off",
+       think_low:"low", think_med:"medium", think_high:"high",
        plan:"Plan", live:"live", resume:"Resume", send:"Send", stop:"Stop",
        placeholder:"Type a task or chat… (Enter to send · Shift+Enter for newline)", newline:"New line",
        you:"You", assistant:"Mingbird", welcome:"What can I help you with?",
@@ -406,7 +410,7 @@ const I18N = {
        temp_l:"Temperature", np_l:"Max output", think_l:"Thinking",
        sys_l:"System prompt", sys_enable:"Use a custom system prompt (replaces built-in)",
        ctx_note:"small models: bigger = more memory", temp_note:"empty = Ollama default",
-       np_note:"-1 = unlimited (desktop)", think_note:"default = model decides",
+       np_note:"-1 = unlimited (desktop)", think_note:"default = follow model/server",
        prefs_note:"Shared with the desktop app; applies to the next task.",
        save:"Save", cancel:"Cancel", close:"Close",
        about_line1:"A local-first, small-model-first AI agent. Data stays on this machine.",
@@ -428,7 +432,7 @@ function applyLang(){
   document.querySelectorAll("[data-i18n-ph]").forEach(el => { el.placeholder = t(el.dataset.i18nPh); });
   $("convtitle").textContent = curSession ? ($("convtitle").dataset.raw || t("newchat")) : t("newchat");
   $("convsub").textContent = curSession ? t("loaded") : t("tagline");
-  $("thinkval").textContent = thinkState === null ? t("think_def") : (thinkState ? t("think_on") : t("think_off"));
+  $("thinkval").textContent = thinkLabel();
   updateOfflineUI(lastOffline);
   renderSessions();
   renderPlan();
@@ -715,7 +719,7 @@ $("newchat").onclick = () => {
 };
 
 /* ---------------- model / think / offline ---------------- */
-let models = [], modelSel = "", lastOffline = false, thinkState = null;
+let models = [], modelSel = "", lastOffline = false, thinkState = "default";
 let cloud = {enabled: false, base_url: "", model: "", has_key: false};
 function renderModelMenu(){
   const m = $("modelmenu");
@@ -759,16 +763,27 @@ $("modelpill").onclick = (e) => {
   m.classList.toggle("hidden");
 };
 document.addEventListener("click", () => $("modelmenu").classList.add("hidden"));
+// v3.3.2 思考深度五档:thinkState 存档位字符串(default/off/low/medium/high),
+// 与桌面版 gui_prefs.json 同口径;旧 bool 值经 normThink 迁移(开→high,关→off)。
+const THINK_ORDER = ["default", "off", "low", "medium", "high"];
+function normThink(v){
+  if (v === true) return "high";
+  if (v === false) return "off";
+  return THINK_ORDER.includes(v) ? v : "default";
+}
+function thinkLabel(){
+  return {default: t("think_def"), off: t("think_off"), low: t("think_low"),
+          medium: t("think_med"), high: t("think_high")}[thinkState] || t("think_def");
+}
 $("thinkpill").onclick = () => {
-  thinkState = thinkState === null ? true : (thinkState === true ? false : null);
+  thinkState = THINK_ORDER[(THINK_ORDER.indexOf(thinkState) + 1) % THINK_ORDER.length];
   updateThinkUI();
   fetch("/api/prefs", {method:"POST", headers:{"Content-Type":"application/json"},
     body: JSON.stringify({think: thinkState})});
 };
 function updateThinkUI(){
-  $("thinkval").textContent = thinkState === null ? t("think_def") :
-      (thinkState ? t("think_on") : t("think_off"));
-  $("thinkpill").classList.toggle("active", thinkState !== null);
+  $("thinkval").textContent = thinkLabel();
+  $("thinkpill").classList.toggle("active", thinkState !== "default");
 }
 function setCloud(on){
   fetch("/api/cloud", {method:"POST", headers:{"Content-Type":"application/json"},
@@ -854,7 +869,7 @@ $("p-save").onclick = () => {
   const prefs = {ctx: parseInt($("p-ctx").value),
                  temp: tv === "" ? null : parseFloat(tv),
                  num_predict: parseInt($("p-np").value),
-                 think: $("p-think").value === "" ? null : ($("p-think").value === "1"),
+                 think: normThink($("p-think").value),
                  sys_enable: $("p-sysen").checked, sys_text: $("p-systext").value};
   const cloudBody = {enabled: $("p-clouden").checked,
                      base_url: $("p-cloudbase").value.trim(),
@@ -867,7 +882,7 @@ $("p-save").onclick = () => {
       body: JSON.stringify(cloudBody)}).then(r=>r.json())
   ]).then(([, cd]) => {
       cloud = cd.cloud || cloud;
-      thinkState = prefs.think; updateThinkUI();
+      thinkState = normThink(prefs.think); updateThinkUI();
       if (cloudBody.enabled && !cloud.enabled) addNote(t("cloud_incomplete"));
       $("p-cloudkey").value = "";
       updateModelName(); updateOfflineUI(lastOffline); refreshStatus();
@@ -881,10 +896,10 @@ function loadPrefs(){
     $("p-ctx").value = p.ctx || 131072;
     $("p-temp").value = (p.temp === null || p.temp === undefined) ? "" : p.temp;
     $("p-np").value = p.num_predict && p.num_predict > 0 ? p.num_predict : 2048;
-    $("p-think").value = p.think === true ? "1" : (p.think === false ? "0" : "");
+    $("p-think").value = normThink(p.think);
     $("p-sysen").checked = !!p.sys_enable;
     $("p-systext").value = p.sys_text || "";
-    thinkState = p.think === true ? true : (p.think === false ? false : null);
+    thinkState = normThink(p.think);
     updateThinkUI();
     cloud = d.cloud || cloud;
     $("p-clouden").checked = !!cloud.enabled;

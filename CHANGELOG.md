@@ -1,5 +1,22 @@
 # Changelog
 
+## v3.3.2 (2026-12-09)
+
+Thinking-depth release — from a live session with the reporter's own Strata server: the thinking control was a binary switch whose cloud-side spelling was silently ignored, and cloud models never streamed. Tests: **794 green** (763 + 31 new, double-run verified).
+
+### ✨ Added
+- **Thinking depth levels (default / off / low / medium / high)**: the toolbar toggle becomes a five-level picker (desktop + webui; shared prefs migrate old on/off automatically — explicit "on" → high, which is wire-identical to the old `think:true` on Ollama). One canonical level, per-backend spelling: Ollama gets the top-level `think` boolean it actually honors (measured on 0.35.1: `chat_template_kwargs`/options/top-level `reasoning_effort` are all silently dropped there, and `think:"high"` as a string is accepted but indistinguishable from `true` — so low/medium/high collapse to on, honestly); OpenAI-compatible endpoints (cloud + local) get a dialect ladder — `reasoning_effort` → `chat_template_kwargs.enable_thinking` → top-level `enable_thinking` → send nothing — walked only on 400/422 whose error names a thinking field, with the winning spelling cached per endpoint and a one-line honest note when everything is rejected. Measured on the reporter's server: effort off/low/medium → 0/54/182 reasoning chars; top-level `enable_thinking:false` → silently ignored (277 chars of thinking anyway).
+- **True streaming for cloud models**: cloud calls request SSE and deliver thinking/answer deltas as they arrive — the GUI shows them live exactly like local engines (the old path buffered the whole response, then dumped it at once). The SSE consumer is shared with the local OpenAI-compatible path (single implementation): inline-`<think>` splitting, tool arguments torn across deltas reassembled by index, usage capture, and a JSON-body fallback guard for servers that ignore `stream:true`.
+
+### 🔧 Fixed
+- **`[ctx-ledger] 跳过: HTTPError 404` noise on every task in cloud mode** (reporter's live report): the GUI passes the cloud model name down, and the ledger probed the local Ollama for weights that don't exist there. Cloud and OpenAI-compatible engines now skip the ledger up front — measured: zero noise lines, while local-mode ledger still runs and re-binds as designed (observed both a hold at 128K and an AUTO downgrade to 8K under memory pressure).
+- **The cloud thinking switch never worked**: v1.8.0's unconditional top-level `enable_thinking:false` is silently ignored by Strata-style servers (thinking stayed on every turn) and rejected with 400 by strict OpenAI-style servers. Removed with the level rework — the default level now sends no thinking field at all, following the server default (the same philosophy that removed the hidden "thinking off" default in v1.7.0).
+
+### 🧱 Engineering
+- 794 green, double-run; 31 new pins (level truth table incl. legacy "1"/"0" mapping / Ollama payload per level / ladder shapes + cache-first ordering + 400-walk + unrelated-400-never-walks + degraded-with-note / cloud streaming: incremental callbacks, torn tool args, inline-think split, JSON fallback / ledger engine-skip ×2 / GUI+webui prefs migration ×2 / source pins).
+- Suite hermeticity: three existing files read the machine's real `config.json` — with cloud enabled on the dev machine they took the cloud branch (confirmed by running: failures standalone, partially masked in full-run order). Engine config is now pinned in `test_guards` / `test_sampling_three_state` / `test_ctx_ledger`.
+- Live verification beyond stubs: real Strata SSE probe (118 reasoning deltas, first at 2.1s) + full agent runs on both engines — cloud task / multi-turn / off-level, and local qwen3.5:4b task / multi-turn / off-level (519 thinking frames streamed at default level; 0 frames at off). gemma4:e2b is no longer installed on this machine; qwen3.5:4b (the other v3.3.1 baseline) stood in as the local small-model arm.
+
 ## v3.3.1 (2026-11-29)
 
 Context-engineering release — the main line for "local small models don't have the memory for a big context": **a VRAM ledger that picks the window, pointerized tool output, and structured compaction**. Tests: **763 green** (736 + 27 new, double-run verified).

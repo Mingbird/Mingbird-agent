@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""v1.7.0 采样三态语义测试:温度/思考 未设置=请求不带字段(ollama 默认),
-显式设置(含 0/关)=显式下发。直接对 /api/chat 载荷构造断言,不发真实网络请求
-(urlopen 被替换,载荷从捕获的请求体解析)。
+"""v1.7.0 采样语义测试:温度 未设置=请求不带字段(ollama 默认),显式设置(含 0)=
+显式下发。v3.3.2:思考从三态升级五档(default/off/low/medium/high),本文件
+同步换值;载荷断言口径不变(直接对 /api/chat 载荷构造断言,不发真实网络请求,
+urlopen 被替换,载荷从捕获的请求体解析)。
 """
 import importlib.util
 import io
@@ -25,6 +26,17 @@ def oa():
     except SystemExit:
         pass
     return mod
+
+
+@pytest.fixture(autouse=True)
+def _clean_engine_cfg(oa, monkeypatch):
+    """v3.3.2:引擎门禁钉死干净本地 ollama 配置。call_chat 按 cloud_provider/
+    backend_openai 分发引擎——本机 config.json 2026-12-08 起 cloud=enabled,
+    不钉则本文件全部载荷测试走云端分支,结果取决于跑测试的机器(issue#7
+    no_proxy 事故同款机器态依赖;全量跑时曾被其他文件的缓存残留偶然掩盖,
+    单跑即翻车——实锤过)。"""
+    import appconfig as _ac
+    monkeypatch.setattr(_ac, "_cache", {"local_backend": {"type": "ollama"}})
 
 
 class FakeResp:
@@ -62,11 +74,16 @@ def test_parse_temp_env_three_states(oa):
     assert oa._parse_temp_env("abc") is None         # 非法按未设置处理(不崩)
 
 
-def test_parse_think_env_three_states(oa):
-    assert oa._parse_think_env(None) is None         # 未设置 → None
-    assert oa._parse_think_env("") is None
-    assert oa._parse_think_env("1") is True          # 显式开
-    assert oa._parse_think_env("0") is False         # 显式关
+def test_parse_think_env_levels(oa):
+    """v3.3.2 五档:未设置/空 → default(跟随引擎默认);旧三态兼容 "1"→high
+    (=旧 think:true 同线语义)、"0"→off。完整真值表在 test_think_levels.py。"""
+    assert oa._parse_think_env(None) == "default"
+    assert oa._parse_think_env("") == "default"
+    assert oa._parse_think_env("1") == "high"
+    assert oa._parse_think_env("0") == "off"
+    assert oa._parse_think_env("low") == "low"
+    assert oa._parse_think_env("medium") == "medium"
+    assert oa._parse_think_env("high") == "high"
 
 
 # ---- 载荷构造:未设置 = 完全不带字段 ----
@@ -78,7 +95,7 @@ def test_unset_omits_temperature_and_think(oa, monkeypatch):
                         _capture_urlopen(captured, FakeResp(
                             b'{"message":{"role":"assistant","content":"ok"}}')))
     monkeypatch.setattr(oa, "TEMP", None)
-    monkeypatch.setattr(oa, "THINK", None)
+    monkeypatch.setattr(oa, "THINK", "default")
     oa.call_chat("m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[])
     p = captured[0]
     assert "temperature" not in p["options"]
@@ -93,7 +110,7 @@ def test_explicit_temp_zero_is_sent(oa, monkeypatch):
                         _capture_urlopen(captured, FakeResp(
                             b'{"message":{"role":"assistant","content":"ok"}}')))
     monkeypatch.setattr(oa, "TEMP", 0.0)
-    monkeypatch.setattr(oa, "THINK", None)
+    monkeypatch.setattr(oa, "THINK", "default")
     oa.call_chat("m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[])
     p = captured[0]
     assert p["options"]["temperature"] == 0.0
@@ -106,33 +123,35 @@ def test_explicit_temp_value_is_sent(oa, monkeypatch):
                         _capture_urlopen(captured, FakeResp(
                             b'{"message":{"role":"assistant","content":"ok"}}')))
     monkeypatch.setattr(oa, "TEMP", 0.7)
-    monkeypatch.setattr(oa, "THINK", None)
+    monkeypatch.setattr(oa, "THINK", "default")
     oa.call_chat("m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[])
     assert captured[0]["options"]["temperature"] == 0.7
 
 
-# ---- 载荷构造:think 显式开/关(顶层字段) ----
+# ---- 载荷构造:思考档位 → 顶层 think 字段(v3.3.2 实测:ollama 只认顶层布尔) ----
 
-def test_explicit_think_true_is_top_level(oa, monkeypatch):
+def test_explicit_think_on_level_is_top_level(oa, monkeypatch):
+    """显式档位(low/medium/high 任一)→ 顶层 think=true;放 options 会被 ollama
+    静默丢弃(2026-09-02 实锤),档位本身 ollama 不分级(2026-12-09 实测)。"""
     captured = []
     monkeypatch.setattr(oa.urllib.request, "urlopen",
                         _capture_urlopen(captured, FakeResp(
                             b'{"message":{"role":"assistant","content":"ok"}}')))
     monkeypatch.setattr(oa, "TEMP", None)
-    monkeypatch.setattr(oa, "THINK", True)
+    monkeypatch.setattr(oa, "THINK", "high")
     oa.call_chat("m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[])
     p = captured[0]
     assert p["think"] is True
     assert "think" not in p["options"]               # 顶层字段,放 options 会被 ollama 丢弃
 
 
-def test_explicit_think_false_is_top_level(oa, monkeypatch):
+def test_explicit_think_off_is_top_level_false(oa, monkeypatch):
     captured = []
     monkeypatch.setattr(oa.urllib.request, "urlopen",
                         _capture_urlopen(captured, FakeResp(
                             b'{"message":{"role":"assistant","content":"ok"}}')))
     monkeypatch.setattr(oa, "TEMP", None)
-    monkeypatch.setattr(oa, "THINK", False)
+    monkeypatch.setattr(oa, "THINK", "off")
     oa.call_chat("m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[])
     p = captured[0]
     assert p["think"] is False
@@ -153,7 +172,7 @@ def test_non_thinking_model_400_retry_drops_think(oa, monkeypatch):
 
     monkeypatch.setattr(oa.urllib.request, "urlopen", flaky)
     monkeypatch.setattr(oa, "TEMP", None)
-    monkeypatch.setattr(oa, "THINK", False)
+    monkeypatch.setattr(oa, "THINK", "off")
     r = oa.call_chat("m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[])
     assert calls["n"] == 2
     assert "think" not in captured[0]
@@ -161,7 +180,7 @@ def test_non_thinking_model_400_retry_drops_think(oa, monkeypatch):
 
 
 def test_think_unset_400_does_not_retry(oa, monkeypatch):
-    """未设置 think 时 400 不应触发去参重试(载荷本就无 think,重试无意义)。"""
+    """default 档(载荷无 think)400 不应触发去参重试(重试无意义)。"""
     calls = {"n": 0}
 
     def boom(req, timeout=10):
@@ -170,7 +189,7 @@ def test_think_unset_400_does_not_retry(oa, monkeypatch):
 
     monkeypatch.setattr(oa.urllib.request, "urlopen", boom)
     monkeypatch.setattr(oa, "TEMP", None)
-    monkeypatch.setattr(oa, "THINK", None)
+    monkeypatch.setattr(oa, "THINK", "default")
     with pytest.raises(urllib.error.HTTPError):
         oa.call_chat("m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[])
     assert calls["n"] == 1
@@ -179,7 +198,7 @@ def test_think_unset_400_does_not_retry(oa, monkeypatch):
 # ---- 思考非空、正文为空:如实上报,按正常空响应路径处理 ----
 
 def test_stream_thinking_only_response_carries_thinking(oa, monkeypatch):
-    """thinking 模型裸请求(未设置)下思考烧光预算 → 流式返回携带 thinking、
+    """thinking 模型裸请求(default 档)下思考烧光预算 → 流式返回携带 thinking、
     content 为空;主循环据此计空轮进防护梯,不崩、不死循环。"""
     lines = [
         json.dumps({"message": {"role": "assistant", "thinking": "让我想想…"},
@@ -192,7 +211,7 @@ def test_stream_thinking_only_response_carries_thinking(oa, monkeypatch):
     monkeypatch.setattr(oa.urllib.request, "urlopen",
                         _capture_urlopen(captured, FakeStreamResp(lines)))
     monkeypatch.setattr(oa, "TEMP", None)
-    monkeypatch.setattr(oa, "THINK", None)
+    monkeypatch.setattr(oa, "THINK", "default")
     toks, thinks = [], []
     r = oa.call_chat("m", [{"role": "user", "content": "hi"}], ctx=1024, tools=[],
                      stream=True, on_token=toks.append, on_think=thinks.append)

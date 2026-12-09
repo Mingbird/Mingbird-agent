@@ -124,6 +124,8 @@ _T = {
     "鸣鸟 · 本地 AI 助手": "Mingbird · Local AI Assistant",
     "模型:": "Model:", "会话:无": "Session: none", "目录:": "Dir:",
     "思考:": "Thinking:", "默认": "Default", "开": "On", "关": "Off",
+    # v3.3.2 思考深度五档的档位名(低/中/高;桌面与 webui 各自翻译)
+    "低": "Low", "中": "Medium", "高": "High",
     "[思考: ": "[Thinking: ", "留空=用 Ollama 默认": "(empty = Ollama default)",
     "温度输入无效,已保留原设置": "Invalid temperature; previous setting kept",
     "⚙ 设置": "⚙ Settings", "🌓 主题": "🌓 Theme",
@@ -727,7 +729,7 @@ class AgentGUI:
         # 文件里的显式数值原样保留,用户定案不被静默改写。
         d = {"theme": "minty-light", "ui_mode": "auto", "ctx": 0, "temp": None,
              "num_predict": 2048, "sys_enable": False, "sys_text": "",
-             "think": None, "prefver": 2, "stt_lang": "zh"}
+             "think": "default", "prefver": 2, "stt_lang": "zh"}
         try:
             j = json.load(open(PREFS_FILE, encoding="utf-8")); d.update(j)
             # 与 webui/server.py _prefs_load 同口径:旧版隐藏默认(温度 0、思考开)
@@ -738,6 +740,18 @@ class AgentGUI:
                     d["temp"] = None
                 if d.get("think") is True:
                     d["think"] = None
+            # v3.3.2 思考深度五档迁移:旧三态 bool → 档位字符串(显式"开"→high,
+            # 与旧 think:true 在 Ollama 路径同线语义;"关"→off;None/非法→default)。
+            # 字符串原样通过(桌面与 webui 共用本文件,两端同口径迁移)。
+            _tv = d.get("think")
+            if _tv is None:
+                d["think"] = "default"
+            elif _tv is True:
+                d["think"] = "high"
+            elif _tv is False:
+                d["think"] = "off"
+            elif _tv not in ("default", "off", "low", "medium", "high"):
+                d["think"] = "default"
         except Exception:
             pass
         return d
@@ -748,17 +762,18 @@ class AgentGUI:
         except Exception:
             pass
 
-    # ================= 思考三态(工具栏快切) =================
+    # ================= 思考深度五档(工具栏选择,v3.3.2) =================
     def _think_states(self):
-        """思考下拉的(显示值→prefs 值)映射,None=未设置=ollama 默认。"""
-        return {_t("默认"): None, _t("开"): True, _t("关"): False}
+        """思考菜单的(显示值→prefs 档位值)映射。default=跟随引擎/模型/服务端
+        默认;off/low/medium/high=显式档位(Ollama 折叠为 think 布尔,OpenAI 兼容
+        端点按方言阶梯下发 reasoning_effort/chat_template_kwargs 等字段)。"""
+        return {_t("默认"): "default", _t("关"): "off", _t("低"): "low",
+                _t("中"): "medium", _t("高"): "high"}
 
     def _on_think_selected(self, _e=None):
-        self.prefs["think"] = self._think_states().get(self.think_var.get())
+        self.prefs["think"] = self._think_states().get(self.think_var.get(), "default")
         self.save_prefs()
-        v = self.prefs["think"]
-        _shown = _t("默认") if v is None else (_t("开") if v else _t("关"))
-        self.log_note(_t("[思考: ") + _shown + "]")
+        self.log_note(_t("[思考: ") + self.think_var.get() + "]")
 
     # ================= DPI/排版辅助 =================
     def _scaled_geo(self, w, h):
@@ -1004,15 +1019,15 @@ class AgentGUI:
 
         _vals = list(getattr(self, "_model_map", {}) or {})
         self.model_var = tk.StringVar(value=(_vals[0] if _vals else ""))
+        _think_rev = {v: k for k, v in self._think_states().items()}
         self.think_var = tk.StringVar(
-            value={None: _t("默认"), True: _t("开"), False: _t("关")}.get(
-                self.prefs.get("think"), _t("默认")))
+            value=_think_rev.get(self.prefs.get("think"), _t("默认")))
         self.cloud_var = tk.StringVar(value="")
 
         self.model_btn = v4.Pill(right, "", self._model_menu, T, kind="surface",
                                  h=30, padx=12, radius=8)
         self.model_btn.pack(side="left", padx=(0, int(6 * S)), pady=int(12 * S))
-        self.think_btn = v4.Pill(right, "", self._cycle_think, T, kind="surface",
+        self.think_btn = v4.Pill(right, "", self._think_menu, T, kind="surface",
                                  h=30, padx=12, radius=8)
         self.think_btn.pack(side="left", padx=(0, int(6 * S)), pady=int(12 * S))
         self.offline_btn = v4.Pill(right, "", self._toggle_offline, T,
@@ -1088,11 +1103,22 @@ class AgentGUI:
         self._sync_cloud_box()
         self._sync_model_btn()
 
-    def _cycle_think(self):
-        states = list(self._think_states().keys())
+    def _think_menu(self):
+        """v3.3.2:三态循环按钮 → 五档弹出菜单(档位多了循环点击太笨,与模型
+        菜单同款交互;当前档打 ✓)。"""
+        menu = tk.Menu(self.root, tearoff=0, bg=self.T["surface"],
+                       fg=self.T["text"], activebackground=self.T["soft"],
+                       activeforeground=self.T["primary"], bd=0,
+                       font=v4.FONT_SM)
         cur = self.think_var.get()
-        nxt = states[(states.index(cur) + 1) % len(states)] if cur in states else states[0]
-        self.think_var.set(nxt)
+        for label in self._think_states():
+            menu.add_command(label=("✓ " if label == cur else "    ") + label,
+                             command=lambda x=label: self._pick_think(x))
+        menu.tk_popup(self.think_btn.winfo_rootx(),
+                      self.think_btn.winfo_rooty() + self.think_btn.winfo_height() + 4)
+
+    def _pick_think(self, label):
+        self.think_var.set(label)
         self._on_think_selected()
         self._sync_think_btn()
 
@@ -3457,12 +3483,14 @@ class AgentGUI:
         env["AGENT_STREAM"] = "1"   # 对话流式输出 + 思考流
         env["AGENT_LANG"] = _LANG   # v2.0.1 会话标题按界面语言起名(中文界面→中文标题)
         # 采样三态(v1.7.0):未设置 → 从 env 里删掉继承值,agent 载荷即不带
-        # temperature/think 字段(ollama 默认);显式选择(含 0/关)才透传。
+        # temperature 字段(ollama 默认);显式选择(含 0)才透传。
+        # 思考深度五档(v3.3.2):恒透传档位值(default 也显式设,agent 侧
+        # _parse_think_env 归一;旧 "1"/"0" 兼容映射在 agent 侧)。
         _tv = self.prefs.get("think")
-        if _tv is None:
-            env.pop("AGENT_THINK", None)
+        if _tv in ("default", "off", "low", "medium", "high"):
+            env["AGENT_THINK"] = str(_tv)
         else:
-            env["AGENT_THINK"] = "1" if _tv else "0"
+            env.pop("AGENT_THINK", None)
         # v3.3.1(A档):0=自动 → 不设 AGENT_CTX,agent 侧内存账本按模型+内存定窗;
         # 显式数值照旧透传(用户定案优先)。
         if self.prefs.get("ctx"):

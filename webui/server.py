@@ -69,11 +69,11 @@ def _decode_frame(payload):
 
 
 def _prefs_load():
-    # v1.7.0 采样三态:temp/think 为 None = 未设置 = 请求不带字段,用 ollama 默认。
+    # v1.7.0 采样三态:temp 为 None = 未设置 = 请求不带字段,用 ollama 默认。
     # prefver 迁移与桌面版 load_prefs 同口径:旧版(无标记)文件的 temp=0.0 /
     # think=True 是隐藏默认值而非用户显式选择,一次性迁为未设置。
     d = {"ui_mode": "auto", "ctx": 131072, "temp": None, "num_predict": 2048,
-         "think": None, "sys_enable": False, "sys_text": "", "prefver": 2}
+         "think": "default", "sys_enable": False, "sys_text": "", "prefver": 2}
     try:
         j = json.load(open(PREFS_FILE, encoding="utf-8"))
         d.update(j)
@@ -82,6 +82,18 @@ def _prefs_load():
                 d["temp"] = None
             if d.get("think") is True:
                 d["think"] = None
+        # v3.3.2 思考深度五档迁移(与桌面版 load_prefs 同口径):bool → 档位
+        # 字符串(None/非法→default;显式开→high;关→off),字符串原样通过。
+        # gui_prefs.json 由桌面与 webui 共用,两端必须同口径,否则互相冲掉档位。
+        _tv = d.get("think")
+        if _tv is None:
+            d["think"] = "default"
+        elif _tv is True:
+            d["think"] = "high"
+        elif _tv is False:
+            d["think"] = "off"
+        elif _tv not in ("default", "off", "low", "medium", "high"):
+            d["think"] = "default"
     except Exception:
         pass
     return d
@@ -195,13 +207,15 @@ def start_agent(prompt, model_key, resume):
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["AGENT_STREAM"] = "1"
-    # 采样三态(v1.7.0):未设置 → 从 env 删掉继承值,agent 载荷即不带
-    # temperature/think 字段(ollama 默认);显式选择(含 0/关)才透传。
+    # 采样(v1.7.0):temp 未设置 → 从 env 删掉继承值,agent 载荷不带 temperature。
+    # 思考深度五档(v3.3.2):档位值原样透传(agent 侧 _parse_think_env 归一,
+    # 旧 "1"/"0" 兼容映射也在 agent 侧);_prefs_load 已把 bool 迁成档位字符串,
+    # 到这里只可能是合法档位或垃圾值(垃圾→删掉,agent 按 default)。
     tv = prefs.get("think")
-    if tv is None:
-        env.pop("AGENT_THINK", None)
+    if tv in ("default", "off", "low", "medium", "high"):
+        env["AGENT_THINK"] = str(tv)
     else:
-        env["AGENT_THINK"] = "1" if tv else "0"
+        env.pop("AGENT_THINK", None)
     env["AGENT_CTX"] = str(prefs.get("ctx", 131072))
     tp = prefs.get("temp")
     if tp is None:

@@ -90,6 +90,12 @@ _MOCK_MI = {"general.architecture": "qwen35", "qwen35.block_count": 32,
 
 
 def _mock_ledger_env(monkeypatch, weights=2 * 2 ** 30, budget=8 * 2 ** 30):
+    # v3.3.2:账本入口新增引擎门禁(cloud_provider/backend_openai 非空→跳过——
+    # 云端/OpenAI 兼容引擎的模型名在本地 ollama 无权重,/api/show 必 404,
+    # 2026-12-08 用户实机报告每任务一行"[ctx-ledger] 跳过: HTTPError"噪声)。
+    # 本机 config.json 已启用 cloud,不钉配置缓存则门禁吞掉全部账本断言
+    # (套件依赖机器状态,违反确定性铁律)。
+    monkeypatch.setattr(A.appconfig, "_cache", {"local_backend": {"type": "ollama"}})
     monkeypatch.setattr(A, "_ollama_json",
                         lambda path, payload, timeout=600: {"model_info": dict(_MOCK_MI)})
     monkeypatch.setattr(A, "_weights_bytes", lambda model, mi: (weights, "manifest"))
@@ -139,6 +145,7 @@ def test_ctx_ledger_skips_child_sandbox(monkeypatch):
     """并行子代理:不探测不接管(父进程解析值经 env 继承)。"""
     monkeypatch.setattr(A, "CTX_BUDGET", 131072)
     monkeypatch.setenv("AGENT_CHILD_SANDBOX", "1")
+    monkeypatch.setattr(A.appconfig, "_cache", {"local_backend": {"type": "ollama"}})
     called = []
     monkeypatch.setattr(A, "_ollama_json",
                         lambda *a, **k: called.append(a) or (_ for _ in ()).throw(AssertionError("called")))
@@ -146,11 +153,48 @@ def test_ctx_ledger_skips_child_sandbox(monkeypatch):
     assert called == []
 
 
+def test_ctx_ledger_skips_cloud_engine(monkeypatch, capsys):
+    """v3.3.2 issue 修复(2026-12-08 用户实机):云端模式下 GUI 把云端模型名
+    传下来,账本对本地 ollama 发 /api/show 必 404 → 每任务一行噪声。云端引擎
+    没有本地权重,账本不适用:直接跳过,零探测零输出。"""
+    monkeypatch.setattr(A, "CTX_BUDGET", 131072)
+    monkeypatch.setenv("AGENT_CHILD_SANDBOX", "")
+    monkeypatch.setattr(A.appconfig, "_cache",
+                        {"cloud": {"enabled": True,
+                                   "base_url": "https://example.invalid/v1",
+                                   "model": "remote-model"}})
+
+    def boom(*a, **k):
+        raise AssertionError("云端模式不得探测本地 ollama")
+    monkeypatch.setattr(A, "_ollama_json", boom)
+    A._ctx_ledger("remote-model")
+    assert A.CTX_BUDGET == 131072
+    assert capsys.readouterr().out == ""          # 零噪声(404 行消失)
+
+
+def test_ctx_ledger_skips_openai_engine(monkeypatch, capsys):
+    """v3.3.2:OpenAI 兼容本地引擎(LM Studio/llama.cpp/vLLM)同判——ollama
+    不在推理路径上,模型名对本地 ollama 无意义,跳过。"""
+    monkeypatch.setattr(A, "CTX_BUDGET", 131072)
+    monkeypatch.setenv("AGENT_CHILD_SANDBOX", "")
+    monkeypatch.setattr(A.appconfig, "_cache",
+                        {"local_backend": {"type": "openai",
+                                           "base_url": "http://127.0.0.1:1234/v1"}})
+
+    def boom(*a, **k):
+        raise AssertionError("OpenAI 兼容引擎不得探测本地 ollama")
+    monkeypatch.setattr(A, "_ollama_json", boom)
+    A._ctx_ledger("some-lm-model")
+    assert A.CTX_BUDGET == 131072
+    assert capsys.readouterr().out == ""
+
+
 def test_ctx_ledger_silent_on_failure(monkeypatch, capsys):
     """任何失败静默跳过:账本绝不把会话搞挂。"""
     monkeypatch.setattr(A, "_CTX_EXPLICIT", False)
     monkeypatch.setattr(A, "CTX_BUDGET", 131072)
     monkeypatch.setenv("AGENT_CHILD_SANDBOX", "")
+    monkeypatch.setattr(A.appconfig, "_cache", {"local_backend": {"type": "ollama"}})
 
     def boom(*a, **k):
         raise OSError("server down")

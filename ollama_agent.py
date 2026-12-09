@@ -13,9 +13,12 @@
   AGENT_TEMP        温度(未设置=请求不带 temperature 字段,用 ollama/模型默认;
                     显式设置含 0 则按设置下发)
   AGENT_NUMPREDICT  输出上限(默认 8192)
-  AGENT_THINK       思考三态:未设置=不带 think 字段(ollama 出厂默认,thinking
-                    模型默认开);1=显式开;0=显式关(仅 Ollama 引擎;OpenAI 兼容
-                    引擎的思考由服务端 reasoning 解析器决定,v2.1.1)
+  AGENT_THINK       思考深度五档(v3.3.2):default=不带思考字段(跟随引擎/模型/
+                    服务端默认);off/low/medium/high=显式档位。Ollama 路径实测
+                    只认顶层 think 布尔(off→false,三档→true,default→省略);
+                    OpenAI 兼容路径(云端+本地)按方言阶梯下发 reasoning_effort/
+                    chat_template_kwargs 等字段,服务端拒收则逐级降级。旧值兼容:
+                    "1"→high(=旧 think:true 同线语义),"0"→off,未设置→default
   本地引擎          config.json local_backend 段:{} 或 {"type":"ollama"}=默认;
                     {"type":"openai","base_url":...}=LM Studio/llama.app/
                     llama-server/Jan/vLLM 等 OpenAI 兼容本地服务(v2.1.1)
@@ -78,16 +81,25 @@ def _cache_set(key, data):
     except Exception:
         pass
 
-# 三态思考(v1.7.0):None=未设置(/api/chat 不带 think 字段,回归 ollama 出厂默认——
-# 具备 thinking 能力的模型默认开思考,返回独立 thinking 字段);True/False=用户显式
-# 开关,显式下发顶层 think 字段。旧版"默认关思考"(能力模型一律 think:false 抑制)
-# 是发布产品的隐藏特殊性,v1.7.0 移除。
+# 思考深度五档(v3.3.2,取代 v1.7.0 三态):default=不带思考字段(跟随引擎/模型/
+# 服务端默认——v1.7.0 移除"默认关思考"隐藏特殊性的同一哲学,云端路径 v3.3.2 跟进);
+# off/low/medium/high=显式档位。旧三态兼容映射:"1"→high(旧显式"开"=think:true,
+# 在 Ollama 路径与 high 同线语义)、"0"→off;非法值→default(配置手误不应让 agent
+# 起不来,与温度同口径)。
+THINK_LEVELS = ("default", "off", "low", "medium", "high")
+
 def _parse_think_env(raw):
-    """AGENT_THINK 环境变量 → 三态:未设/空=None;'1'=True;'0'/其他=False。"""
-    raw = (raw or "").strip()
-    if raw == "":
-        return None
-    return raw == "1"
+    """AGENT_THINK 环境变量 → 五档字符串(恒为 THINK_LEVELS 之一)。"""
+    raw = (raw or "").strip().lower()
+    if raw in ("", "default"):
+        return "default"
+    if raw in ("0", "false", "off"):
+        return "off"
+    if raw in ("1", "true", "on"):
+        return "high"
+    if raw in ("low", "medium", "high"):
+        return raw
+    return "default"
 
 THINK = _parse_think_env(os.environ.get("AGENT_THINK"))
 # 上下文预算默认 128K(2026-09-05 压测定案):35B MoE 在 32GB UMA 机器上实测
@@ -2746,13 +2758,97 @@ def _cloud_to_openai_messages(messages):
                         "content": str(m.get("content", ""))})
     return out
 
+# ---------------- v3.3.2 思考深度:OpenAI 兼容方言阶梯 ----------------
+# 思考开关的请求字段写法市面不统一(2026-12-08/09 实测,用户 Strata 服务端 12 组
+# 对照 + 本机 Ollama 0.35.1 字段探测):
+#   reasoning_effort: "off"|"low"|"medium"|"high"  Strata✓(off→0/low→54/medium→182
+#     reasoning 字符) OpenAI 标准✓;Strata 服务端 medium→high 映射
+#   chat_template_kwargs:{enable_thinking:bool}    Strata✓ vLLM/SGLang/Qwen3 系✓
+#   顶层 enable_thinking:bool                      Strata 静默忽略(选 off 思考仍
+#     277 字符!v1.8.0 云端默认发的正是它,等于从没关过);DashScope/Qwen 官方系✓
+#   Ollama /api/chat                               只认顶层 think 布尔;ctk/options/
+#     顶层 reasoning_effort 全部静默忽略(实测),think:"high" 字符串接受但与 true 不可辨
+# 策略:按阶梯序下发,服务端回 400/422 且报错点名思考字段 → 降下一档重试;成功档
+# 按端点缓存(后续请求直接命中,不再探)。全部被拒 → 不带思考字段跟随服务端默认
+# (每端点如实打一次日志,不静默)。"静默忽略"型服务器(收字段但不生效)无法在带
+# 内检测,阶梯不为此兜底——实测 Strata 认 effort,主流自托管认 ctk,已覆盖。
+_THINK_DIALECT = {}     # base_url → 上次成功的档位下标
+_THINK_DEGRADED = set() # 已警告过"全被拒"的端点(每端点只说一次)
+
+def _think_rungs(level):
+    """规范档位 → 候选字段组阶梯(default→[{}] 不带字段)。下标即缓存键。"""
+    if level not in ("off", "low", "medium", "high"):
+        return [{}]
+    _off = level == "off"
+    return [
+        {"reasoning_effort": "off" if _off else level},
+        {"chat_template_kwargs": {"enable_thinking": not _off}},
+        {"enable_thinking": not _off},
+        {},
+    ]
+
+_THINK_400_EVIDENCE = ("reasoning_effort", "chat_template_kwargs", "enable_thinking",
+                       "unrecognized", "unsupported", "unknown", "unexpected", "extra")
+
+def _think_candidates(level, base_url):
+    """[(档位下标, 字段组)] 探测序:缓存档优先,其余按阶梯序。"""
+    rungs = _think_rungs(level)
+    order = list(range(len(rungs)))
+    k = _THINK_DIALECT.get(base_url)
+    if isinstance(k, int) and 0 <= k < len(order):
+        order.remove(k)
+        order.insert(0, k)
+    return [(i, rungs[i]) for i in order]
+
+def _think_send(url, base_body, headers, level, base_url, opener, timeout):
+    """带思考档位方言阶梯的 OpenAI 兼容 /chat/completions 发送。
+    opener(req)→响应(调用方传 appconfig.local_open 或 urllib.request.urlopen,
+    云端按设计走代理、本地回环直连)。400/422 且报错点名思考字段 → 下一档;
+    其余错误原样抛(不是方言问题,重试只会浪费)。成功回写方言缓存。"""
+    import urllib.error as _ue
+    cands = _think_candidates(level, base_url)
+    last_err = None
+    for n, (idx, patch) in enumerate(cands):
+        body = dict(base_body)
+        body.update(patch)
+        r = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                   headers=dict(headers))
+        try:
+            resp = opener(r, timeout=timeout)
+        except _ue.HTTPError as e:
+            if e.code in (400, 422) and n + 1 < len(cands):
+                try:
+                    err_body = e.read().decode("utf-8", "replace")
+                except Exception:
+                    err_body = ""
+                if any(k in err_body.lower() for k in _THINK_400_EVIDENCE):
+                    last_err = e
+                    continue
+            raise
+        else:
+            _THINK_DIALECT[base_url] = idx
+            # 降级警告只在用户显式选了档位(off/low/medium/high)却全被拒时说;
+            # default/非法值本来就不带字段,没什么可警告的。
+            if (idx == len(cands) - 1 and level in ("off", "low", "medium", "high")
+                    and base_url not in _THINK_DEGRADED):
+                _THINK_DEGRADED.add(base_url)
+                print(f"[think] {level} 档:服务端拒收全部已知字段写法,"
+                      f"跟随服务端默认(本端点不再重复提示)", flush=True)
+            return resp
+    raise last_err
+
 def _call_cloud(cloud, model, messages, tools, stream, on_token, on_think):
     """云端 OpenAI 兼容端点调用;返回结构与 call_chat 本地路径一致。
-    offline_mode 已在 appconfig.cloud_provider() 层拦截(断网=本地)。"""
+    offline_mode 已在 appconfig.cloud_provider() 层拦截(断网=本地)。
+    v3.3.2:移除 v1.8.0 的无条件顶层 enable_thinking:False——实测该写法被 Strata
+    式服务器静默忽略(思考从未关成),严格 OpenAI 式服务器还会 400 拒收未知字段。
+    现在 default 档不带任何思考字段(跟随服务端默认),显式档位走方言阶梯。
+    v3.3.2(用户需求):云端真流式——stream=True 时请求 SSE,思考/回答随到随回调
+    (旧版固定 stream:False 憋到结尾一次性吐,GUI 看不到云端模型的流式过程)。
+    SSE 消费与本地 openai 路径共享 _openai_stream_sse。"""
     req = {"model": cloud["model"],
            "messages": _cloud_to_openai_messages(messages),
-           "stream": False,
-           "enable_thinking": False}          # 云端默认关思考(与本地统一协议一致)
+           "stream": bool(stream)}
     if NUM_PREDICT and NUM_PREDICT > 0:
         req["max_tokens"] = NUM_PREDICT       # -1=不限:OpenAI 兼容端点无负值语义,省略字段用 provider 默认
     if TEMP is not None:
@@ -2760,36 +2856,40 @@ def _call_cloud(cloud, model, messages, tools, stream, on_token, on_think):
     if tools:
         req["tools"] = tools
         req["tool_choice"] = "auto"
-    r = urllib.request.Request(
-        cloud["base_url"].rstrip("/") + "/chat/completions",
-        data=json.dumps(req).encode(),
-        headers={"Content-Type": "application/json",
-                 "Authorization": "Bearer " + cloud.get("api_key", "")})
-    with urllib.request.urlopen(r, timeout=900) as resp:
-        d = json.loads(resp.read())
-    msg = d["choices"][0]["message"]
-    om = {"role": "assistant", "content": msg.get("content") or ""}
-    if msg.get("reasoning_content"):
-        om["reasoning_content"] = msg["reasoning_content"]
-    if msg.get("tool_calls"):
-        om["tool_calls"] = [{"id": tc.get("id"), "type": "function",
-                             "function": {"name": tc["function"]["name"],
-                                          "arguments": json.loads(tc["function"]["arguments"] or "{}")}}
-                            for tc in msg["tool_calls"]]
-    usage = d.get("usage") or {}
-    res = {"model": cloud["model"], "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-           "message": om, "done": True,
-           "done_reason": "tool_calls" if om.get("tool_calls") else "stop",
-           "prompt_eval_count": usage.get("prompt_tokens"),
-           "eval_count": usage.get("completion_tokens")}
-    # 流式口径:与本地流式分支同构(返回组装后的 dict);回调在此触发。
-    if stream:
+    headers = {"Content-Type": "application/json",
+               "Authorization": "Bearer " + cloud.get("api_key", "")}
+    resp = _think_send(
+        cloud["base_url"].rstrip("/") + "/chat/completions", req, headers,
+        THINK, cloud["base_url"], urllib.request.urlopen,
+        900 if not stream else API_TIMEOUT_OPEN)
+    if not stream:
+        with resp:
+            d = json.loads(resp.read())
+        msg = d["choices"][0]["message"]
+        om = {"role": "assistant", "content": msg.get("content") or ""}
+        if msg.get("reasoning_content"):
+            om["reasoning_content"] = msg["reasoning_content"]
+        if msg.get("tool_calls"):
+            om["tool_calls"] = [{"id": tc.get("id"), "type": "function",
+                                 "function": {"name": tc["function"]["name"],
+                                              "arguments": json.loads(tc["function"]["arguments"] or "{}")}}
+                                for tc in msg["tool_calls"]]
+        usage = d.get("usage") or {}
+        # 非流式:回调一次性触发(压缩/问答等内部调用不带回调,guard 即跳过)
         c = om.get("content") or ""
         if c and on_token:
             on_token(c)
         rc = om.get("reasoning_content")
         if rc and on_think:
             on_think(rc)
+    else:
+        with resp:
+            om, usage = _openai_stream_sse(resp, on_token, on_think)
+    res = {"model": cloud["model"], "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "message": om, "done": True,
+           "done_reason": "tool_calls" if om.get("tool_calls") else "stop",
+           "prompt_eval_count": usage.get("prompt_tokens"),
+           "eval_count": usage.get("completion_tokens")}
     return res
 
 # ---------------- v2.1.1 OpenAI 兼容本地引擎(LM Studio / llama.app / llama-server / Jan / vLLM) ----------------
@@ -2888,15 +2988,93 @@ def _openai_tc_args_from_str(s):
     except Exception:
         return {"_raw": s}
 
+def _openai_stream_sse(resp, on_token, on_think):
+    """消费 OpenAI 兼容 SSE 流(v3.3.2 起云端与本地 openai 路径共享,勿再分叉):
+    delta.content 走行内 <think> 分流,delta.reasoning_content/reasoning 直入思考
+    通道,工具增量按 index 拼装(参数字符串跨 delta 撕裂)。返回 (message, usage)。
+    回落守卫:部分服务器无视 stream=true 仍回整个 JSON 体(Content-Type 非
+    event-stream)——按非流式口径解析并一次性触发回调,好过静默返回空。"""
+    ctype = ""
+    try:
+        ctype = str(resp.headers.get("Content-Type", "") or "")
+    except Exception:
+        pass
+    if "json" in ctype.lower() and "event-stream" not in ctype.lower():
+        d = json.loads(resp.read())
+        ch0 = (d.get("choices") or [{}])[0]
+        om = _openai_normalize_message(ch0.get("message") or {})
+        if om["content"] and on_token:
+            on_token(om["content"])
+        if om.get("thinking") and on_think:
+            on_think(om["thinking"])
+        return om, (d.get("usage") or {})
+    parts, thinks = [], []
+    splitter = _InlineThinkSplitter()
+    tc_acc = {}                               # index -> {"id","name","args"}
+    usage = {}
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload)
+        except Exception:
+            continue
+        if chunk.get("usage"):
+            usage.update(chunk["usage"])
+        for ch in chunk.get("choices") or []:
+            delta = ch.get("delta") or {}
+            c = delta.get("content")
+            if c:
+                b_inc, t_inc = splitter.feed(c)
+                if b_inc:
+                    if on_token: on_token(b_inc)
+                    parts.append(b_inc)
+                if t_inc:
+                    if on_think: on_think(t_inc)
+                    thinks.append(t_inc)
+            rc = delta.get("reasoning_content") or delta.get("reasoning")
+            if rc:
+                if on_think: on_think(rc)
+                thinks.append(rc)
+            for dtc in delta.get("tool_calls") or []:
+                a = tc_acc.setdefault(dtc.get("index", 0),
+                                      {"id": None, "name": "", "args": ""})
+                if dtc.get("id"):
+                    a["id"] = dtc["id"]
+                fn = dtc.get("function") or {}
+                if fn.get("name"):
+                    a["name"] += fn["name"]
+                if fn.get("arguments"):
+                    a["args"] += fn["arguments"]
+    b_fin, t_fin = splitter.finish()
+    if b_fin:
+        parts.append(b_fin)
+    if t_fin:
+        thinks.append(t_fin)
+    m = {"role": "assistant", "content": "".join(parts)}
+    if thinks:
+        m["thinking"] = "".join(thinks)
+    if tc_acc:
+        m["tool_calls"] = [
+            {"id": tc_acc[i]["id"], "type": "function",
+             "function": {"name": tc_acc[i]["name"],
+                          "arguments": _openai_tc_args_from_str(tc_acc[i]["args"])}}
+            for i in sorted(tc_acc)]
+    return m, usage
+
 def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
     """v2.1.1 OpenAI 兼容本地引擎调用;返回结构与 call_chat 本地路径一致。
     与云端 _call_cloud 的差异(均为实测口径差异,勿"统一"):
     - api_key 可空:本地服务普遍无鉴权,空 Bearer 头反而会被严格服务判 401;
-    - 不发 enable_thinking:思考由服务端 reasoning 解析器决定,行内 <think> 由
-      分流器兜底剥离;
+    - 思考档位(v3.3.2)与云端同走方言阶梯:default 档不带任何思考字段(行内
+      <think> 由分流器兜底剥离),显式档位按服务端方言下发;
     - 真流式 SSE:本地模型首 token 秒级,憋到结尾再吐会退化体验;工具增量按
       index 拼装(OpenAI 流式口径,参数字符串跨 delta 撕裂)。
-    ollama 专属字段(keep_alive/num_ctx/think 三态)不适用,本路径一律不下发;
+    ollama 专属字段(keep_alive/num_ctx/think 布尔)不适用,本路径一律不下发;
     上下文预算仍按 AGENT_CTX 在 harness 侧裁剪(与引擎无关)。"""
     req = {"model": model,
            "messages": _cloud_to_openai_messages(messages),
@@ -2911,10 +3089,11 @@ def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
     headers = {"Content-Type": "application/json"}
     if lb.get("api_key"):
         headers["Authorization"] = "Bearer " + lb["api_key"]
-    r = urllib.request.Request(lb["base_url"] + "/chat/completions",
-                               data=json.dumps(req).encode(), headers=headers)
+    _timeout = 900 if not stream else API_TIMEOUT_OPEN
+    resp = _think_send(lb["base_url"] + "/chat/completions", req, headers,
+                       THINK, lb["base_url"], appconfig.local_open, _timeout)
     if not stream:
-        with appconfig.local_open(r, timeout=900) as resp:
+        with resp:
             d = json.loads(resp.read())
         ch0 = (d.get("choices") or [{}])[0]
         om = _openai_normalize_message(ch0.get("message") or {})
@@ -2931,64 +3110,9 @@ def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
         if om.get("thinking") and on_think:
             on_think(om["thinking"])
         return res
-    # 流式:SSE data: 行
-    parts, thinks = [], []
-    splitter = _InlineThinkSplitter()
-    tc_acc = {}                               # index -> {"id","name","args"}
-    usage = {}
-    with appconfig.local_open(r, timeout=API_TIMEOUT_OPEN) as resp:
-        for raw in resp:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                break
-            try:
-                chunk = json.loads(payload)
-            except Exception:
-                continue
-            if chunk.get("usage"):
-                usage.update(chunk["usage"])
-            for ch in chunk.get("choices") or []:
-                delta = ch.get("delta") or {}
-                c = delta.get("content")
-                if c:
-                    b_inc, t_inc = splitter.feed(c)
-                    if b_inc:
-                        if on_token: on_token(b_inc)
-                        parts.append(b_inc)
-                    if t_inc:
-                        if on_think: on_think(t_inc)
-                        thinks.append(t_inc)
-                rc = delta.get("reasoning_content") or delta.get("reasoning")
-                if rc:
-                    if on_think: on_think(rc)
-                    thinks.append(rc)
-                for dtc in delta.get("tool_calls") or []:
-                    a = tc_acc.setdefault(dtc.get("index", 0),
-                                          {"id": None, "name": "", "args": ""})
-                    if dtc.get("id"):
-                        a["id"] = dtc["id"]
-                    fn = dtc.get("function") or {}
-                    if fn.get("name"):
-                        a["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        a["args"] += fn["arguments"]
-    b_fin, t_fin = splitter.finish()
-    if b_fin:
-        parts.append(b_fin)
-    if t_fin:
-        thinks.append(t_fin)
-    m = {"role": "assistant", "content": "".join(parts)}
-    if thinks:
-        m["thinking"] = "".join(thinks)
-    if tc_acc:
-        m["tool_calls"] = [
-            {"id": tc_acc[i]["id"], "type": "function",
-             "function": {"name": tc_acc[i]["name"],
-                          "arguments": _openai_tc_args_from_str(tc_acc[i]["args"])}}
-            for i in sorted(tc_acc)]
+    # 流式:SSE 消费与云端共享 _openai_stream_sse(v3.3.2 起单一实现,勿分叉)
+    with resp:
+        m, usage = _openai_stream_sse(resp, on_token, on_think)
     return {"model": model, "message": m,
             "prompt_eval_count": usage.get("prompt_tokens"),
             "eval_count": usage.get("completion_tokens")}
@@ -3027,13 +3151,16 @@ def call_chat(model, messages, ctx=None, tools=None, stream=False, on_token=None
                # v2.0.0:keep_alive 是 /api/chat 顶层字段(进 options 会被静默忽略),
                # 防长工具链期间模型被 ollama 5 分钟默认值卸载重载。
                "keep_alive": KEEP_ALIVE}
-    # 三态思考:think 必须是 /api/chat 的顶层字段,放进 options 会被 ollama 静默丢弃
-    # (2026-09-02 运行时复现实锤:options 形态 thinking=1102/content=0,顶层形态
-    # content 正常)。未设置 → 不带 think 字段(ollama 出厂默认:具备 thinking 能力的
-    # 模型默认开思考);显式开/关 → 顶层 think 字段。思考烧光 NUM_PREDICT 且 content
-    # 为空的空轮由主循环空轮防护梯接管(3 提醒/6 硬复位/额度用尽优雅退出)。
-    if THINK is not None:
-        payload["think"] = bool(THINK)
+    # 思考深度五档(v3.3.2):think 必须是 /api/chat 的顶层字段,放进 options 会被
+    # ollama 静默丢弃(2026-09-02 运行时复现实锤:options 形态 thinking=1102/
+    # content=0,顶层形态 content 正常)。2026-12-09 实测 Ollama 0.35.1 只认顶层
+    # 布尔:ctk/options/顶层 reasoning_effort 全部静默忽略,think:"high" 字符串
+    # 接受但与 true 不可辨 → low/medium/high 一律折叠为 think:true(如实映射,
+    # 不做无效花样),off→false,default→不带字段(ollama 出厂默认:具备 thinking
+    # 能力的模型默认开思考)。思考烧光 NUM_PREDICT 且 content 为空的空轮由主循环
+    # 空轮防护梯接管(3 提醒/6 硬复位/额度用尽优雅退出)。
+    if THINK != "default":
+        payload["think"] = THINK != "off"
 
     def _build_request(p):
         return urllib.request.Request(f"{appconfig.ollama_host()}/api/chat",
@@ -3238,8 +3365,13 @@ def _ctx_ledger(model):
     """A档账本入口。AUTO 档(AGENT_CTX 未显式设置):推荐安全窗口,改写
     CTX_BUDGET 并回写 os.environ["AGENT_CTX"](并行子代理经 dict(os.environ)
     继承解析值,不再各自重复探测);显式设置:只对账+警告,不接管。任何失败
-    静默跳过(保持默认行为,账本绝不把会话搞挂)。子代理沙箱直接跳过。"""
+    静默跳过(保持默认行为,账本绝不把会话搞挂)。子代理沙箱直接跳过。
+    v3.3.2(issue:2026-12-08 用户实机报告):云端/OpenAI 兼容引擎下模型名在本地
+    ollama 无权重,/api/show 必 404 → 每任务开头一行"[ctx-ledger] 跳过: HTTPError"
+    噪声。账本本来就是给本地 ollama KV 定窗的,这两种引擎不适用,直接跳过。"""
     if os.environ.get("AGENT_CHILD_SANDBOX") == "1":
+        return
+    if appconfig.cloud_provider() or appconfig.backend_openai():
         return
     try:
         mi = _ollama_json("/api/show", {"model": model}).get("model_info", {})

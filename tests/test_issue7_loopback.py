@@ -115,16 +115,24 @@ def test_local_open_non_loopback_keeps_default(monkeypatch):
 # ---- 源钉:调用面收敛,防新增裸 urlopen 回潮 ----
 
 def test_source_no_bare_loopback_urlopen_left():
-    """ollama_agent 里裸 urlopen 只允许剩 _call_cloud 一处(云端按设计走代理);
-    agent_gui 的探测点全部换用 local_open;端点框 Ollama 模式显示真实地址。"""
+    """ollama_agent 里裸 urlopen 只允许作为云端 opener 引用存在(云端按设计走代理);
+    agent_gui 的探测点全部换用 local_open;端点框 Ollama 模式显示真实地址。
+    v3.3.2:openai 兼容路径(云端+本地)的发送收编进 _think_send(opener 参数化,
+    思考档位方言阶梯),字面 urlopen 调用点归零——云端 urlopen 只以函数引用
+    出现,本地 openai 的 opener=appconfig.local_open(回环直连)。"""
     src = open(os.path.join(_here, "..", "ollama_agent.py"), encoding="utf-8").read()
-    assert src.count("appconfig.local_open(") >= 12   # 探测3+show1+openai3+probe1+chat6
-    # 剩余裸调用仅云端(_call_cloud 内 2711 一处)
+    assert src.count("appconfig.local_open(") >= 11   # tags探测3+can_think1+openai探测1+chat5+ledger1
+    assert src.count("_think_send(") == 3             # 1 def + 2 调用点(云端/本地 openai)
+    # 云端 opener=裸 urlopen(唯一合法裸引用,v3.3.2 起为函数引用形态;
+    # 流式改造后超时是表达式 900 if not stream else API_TIMEOUT_OPEN,勿钉死旧形状)
+    assert 'cloud["base_url"], urllib.request.urlopen,' in src
+    assert "appconfig.local_open, _timeout)" in src   # 本地 openai opener=回环直连
+    # 字面裸调用点必须为零(全部走 _think_send/local_open)
     import re
     bare = [l for l in src.splitlines()
             if "urllib.request.urlopen(" in l and "appconfig" not in l
             and not l.strip().startswith("#")]
-    assert len(bare) == 1, bare
+    assert len(bare) == 0, bare
     gsrc = open(os.path.join(_here, "..", "agent_gui.py"), encoding="utf-8").read()
     assert gsrc.count("appconfig.local_open(") >= 4    # refresh_models×2 + check_ollama×2
     assert "appconfig.ollama_host()))" in gsrc          # 端点框 Ollama 预填真实地址
