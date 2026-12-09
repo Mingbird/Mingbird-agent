@@ -188,9 +188,10 @@ def test_max_iterations_is_for_else():
 def test_all_finish_gates_exempt_qa():
     """全部 finish 门禁必须带问答豁免:聊天会话的交付是对话本身,任何任务级
     门槛(产物/测试/计划/自查)都不该拦一句寒暄的收尾。"""
-    assert "not _FG_OFF and not qa and not productive_used" in SRC_OA          # 假完成门
-    assert "not qa and not _FG_OFF and finish_claim_warns < 2" in SRC_OA       # 产物核对门
-    assert "not qa and not _FG_OFF and glob.glob" in SRC_OA                    # 测试门
-    assert "not qa and _child_sandbox is None and not _FG_OFF and plan_gate_warns" in SRC_OA
-    assert "not qa and _child_sandbox is None and 'finish_gate_text_only' not in _ABLATION" in SRC_OA
-    assert "not qa and _child_sandbox is None and not finish_reread_used" in SRC_OA
+    # v3.3.3:各门同时豁免软任务闲态(_soft_idle:无证据短句、尚未调用任何工具)
+    assert "not _FG_OFF and not qa and not _soft_idle() and not productive_used" in SRC_OA   # 假完成门
+    assert "not qa and not _soft_idle() and not _FG_OFF and finish_claim_warns < 2" in SRC_OA   # 产物核对门
+    assert "not qa and not _soft_idle() and not _FG_OFF and glob.glob" in SRC_OA   # 测试门
+    assert "not qa and not _soft_idle() and _child_sandbox is None and not _FG_OFF and plan_gate_warns" in SRC_OA
+    assert "not qa and not _soft_idle() and _child_sandbox is None and 'finish_gate_text_only' not in _ABLATION" in SRC_OA
+    assert "not qa and not _soft_idle() and _child_sandbox is None and not finish_reread_used" in SRC_OA

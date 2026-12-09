@@ -1,5 +1,5 @@
-﻿; Mingbird v3.3.2 EN installer (Inno Setup)
-#define MyAppVersion "3.3.2"
+﻿; Mingbird v3.3.3 EN installer (Inno Setup)
+#define MyAppVersion "3.3.3"
 #define MyAppName "Mingbird"
 #define MyAppFullName "Mingbird · Local AI Assistant"
 #define MyAppExe "LocalAgent.exe"
@@ -14,7 +14,7 @@ DefaultDirName={localappdata}\Mingbird
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-OutputBaseFilename=Mingbird-v3.3.2-EN-Setup
+OutputBaseFilename=Mingbird-v3.3.3-EN-Setup
 OutputDir=dist
 SetupIconFile=app.ico
 Compression=lzma2

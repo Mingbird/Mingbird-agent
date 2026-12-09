@@ -736,6 +736,8 @@ _CAT_KEYWORDS = {
     "MCP":  ("mcp", "外部工具", "工具服务", "插件", "服务器", "api", "数据库"),
 }
 
+_BUILD_TARGETS = ("网页版", "网站", "网页游戏", "游戏", "app", "小程序", "页面", "html", "前端",
+                  "软件", "客户端")
 def route_categories(text):
     """任务描述 → 相关类别集合。分类不确定时加载宽默认(文件+代码+网络),宁可多不可少。"""
     cats = set()
@@ -744,6 +746,10 @@ def route_categories(text):
             cats.add(cat)
     if "代码" in cats:
         cats.add("文件")   # 写代码必然要建/改文件
+    # issue #8:"帮我做个网页版贪吃蛇"只命中"网页"→仅网络类,工具面里没有 create_file,
+    # 比完全没命中(宽默认)还窄。带建站/建应用类目标词=要落文件+跑命令,补齐。
+    if cats and any(k in text.lower() for k in _BUILD_TARGETS):
+        cats.update(("文件", "代码"))
     if not cats:
         cats = {"文件", "代码", "网络"}
     return cats
@@ -3934,6 +3940,47 @@ _QA_HINTS = ("什么","怎么","为什么","如何","解释","说明","介绍","
              "what is ", "what are ", "how do i", "how does ", "why is ", "why does ",
              "can you explain", "tell me about", "who is ", "when was ")
 _MUTATE = ("create_file","edit_file","append_file","delete_file","run_bash")
+# 无证据短句的兜底走向:qa=软任务模式(出厂默认,见 _is_soft_intent),task=纯任务模式
+# (实验对照臂:实测 4B 对闲聊 33 轮/270 秒加戏,故不作默认)。AGENT_INTENT_SHORT 可翻,
+# 两臂走同一份代码。
+_INTENT_FALLBACK_QA = os.environ.get("AGENT_INTENT_SHORT", "qa").strip().lower() != "task"
+# issue #8(2026-12-07 实锤):"调用工具,做一个鹅鹕骑自行车的svg"——无任务词、≤40 字,
+# 落进"短消息→问答"兜底,换聊天提示 + 只发只读工具,模型如实答"没有文件写入的工具"
+# (与后端无关,本地引擎同样中招)。两条补充规则,只收窄兜底那一格:
+# ① 点名要工具=任务(用户原话里最强的动手信号);"如何使用工具"这类真问句除外;
+# ② 产出动词 + 产物名词=任务("做一个svg/做个logo");"做个自我介绍/说个笑话"
+#    没有产物名词,照旧问答。_INTERROG=真疑问词,命中则维持原问答判定;
+#    "吗/能否/能不能"是请求的客气形式,不算疑问。
+_TOOL_REQUEST = ("调用工具", "使用工具", "用工具", "调用一下工具", "使用一下工具", "调用你的工具",
+                 "use tools", "use tool", "use your tools", "using tools", "using your tools",
+                 "call tools", "call the tool", "call a tool")
+_MAKE_VERBS = ("做", "画", "绘制", "制作", "生成", "设计", "编写", "开发", "创建",
+               "build", "make", "create", "draw", "design", "generate", "implement", "develop")
+_ARTIFACT_NOUNS = ("svg", "png", "jpg", "jpeg", "gif", "html", "css", "js", "py", "json", "csv",
+                  "xml", "sql", "yaml", "yml", "md", "txt", "pdf", "docx", "doc", "xlsx", "pptx",
+                  "zip", "mp3", "mp4", "logo", "app", "bot", "ppt", "excel",
+                  "文件", "网页", "网站", "页面", "海报", "图标", "表情包", "图片", "照片", "插图",
+                  "表格", "文档", "幻灯片", "图表", "程序", "脚本", "应用", "小程序", "游戏", "软件",
+                  "按钮", "动画", "视频", "音频", "名片", "简历", "贺卡", "模板", "报表", "计算器",
+                  "时钟", "爬虫", "插件", "机器人", "思维导图", "流程图", "架构图", "示意图")
+_INTERROG = ("什么", "为什么", "为何", "如何", "怎么", "怎样", "区别", "原理", "谁", "哪", "多少", "几",
+             "what is ", "what are ", "how do i", "how does ", "how to ", "why is ", "why does ",
+             "who is ", "when was ", "where ")
+
+def _noun_hit(low):
+    """产物名词命中。ASCII 词按"两侧不是字母/数字"判邻接——通用 _hint_hit 的 \\b 在
+    这里失效(Python 的 \\w 含 CJK,"的svg"之间没有词边界,issue #8 原句正是这个形态)。"""
+    for n in _ARTIFACT_NOUNS:
+        if n.isascii():
+            if re.search(r"(?<![a-z0-9])" + re.escape(n) + r"(?![a-z0-9])", low):
+                return True
+        elif n in low:
+            return True
+    return False
+
+def _make_hit(low):
+    """产出动词与产物名词同时出现("做一个svg")。"""
+    return (any(_hint_hit(h, low) for h in _MAKE_VERBS) and _noun_hit(low))
 
 def _hint_hit(hint, low):
     """提示词命中:中文/含非 ASCII 用子串;纯 ASCII 用词边界(防 "hi" 命中 "this"、
@@ -3967,12 +4014,26 @@ def _has_task_progress(messages):
                 return True
     return False
 
-def _is_qa(messages, has_progress=False):
-    """判断最近一条用户消息是"问答"(问句/寒暄)还是"任务"(要动手干活)。
-    问答 → 回答一次即收尾,拦写文件/跑命令;任务 → 正常用工具,绝不强制收尾。
-    跳过 harness 注入的消息,只认真正的用户输入。大小写不敏感(英文任务常以大写开头)。
-    has_progress: 会话里已经出现过产出型工具调用。此时"短且无关键词"的后续指令
-    按任务延续处理(默认兜底规则"≤40 字 → 问答"会把进行中任务的追加指令误判成寒暄)。"""
+def _intent_reason(text):
+    """单条用户文本的意图依据:"task"=有任务证据,"qa"=有问句/寒暄证据,
+    "fallback"=两边都没证据(短句兜底那一格)。只看文本本身,不管会话进度。"""
+    low = text.lower()
+    # 任务词命中 → 任务(优先,避免把"帮我写代码"当问答)
+    if any(_hint_hit(h, low) for h in _TASK_HINTS):
+        return "task"
+    # 点名要工具 / 产出动词+产物名词 → 任务(真疑问词在身则不认,维持原判定)
+    _interrog = any(_hint_hit(h, low) for h in _INTERROG)
+    if not _interrog and (any(_hint_hit(h, low) for h in _TOOL_REQUEST)
+                          or _make_hit(low)):
+        return "task"
+    # 问句/寒暄命中 → 问答
+    if any(_hint_hit(h, low) for h in _QA_HINTS):
+        return "qa"
+    # 短消息(≤40字)无动作词 → 无证据;更长的按任务
+    return "fallback" if len(text) <= 40 else "task"
+
+def _last_user_text(messages):
+    """最近一条真实用户输入(harness 注入/摘要/压缩消息跳过);没有则 None。"""
     for m in reversed(messages):
         if m.get("role") == "user":
             text = str(m.get("content","") or "").strip()
@@ -3981,18 +4042,38 @@ def _is_qa(messages, has_progress=False):
             if (any(text.startswith(p) for p in _HARNESS_NOTE_PREFIXES)
                     or "[先前上下文摘要]" in text or "上下文已压缩" in text):
                 continue
-            low = text.lower()
-            # 任务词命中 → 任务(优先,避免把"帮我写代码"当问答)
-            if any(_hint_hit(h, low) for h in _TASK_HINTS):
-                return False
-            # 问句/寒暄命中 → 问答
-            if any(_hint_hit(h, low) for h in _QA_HINTS):
-                return True
-            # 短消息(≤40字)无动作词 → 问答;但会话已有实际工作时按任务延续
-            if len(text) <= 40:
-                return not has_progress
-            return False
+            return text
+    return None
+
+def _is_qa(messages, has_progress=False):
+    """判断最近一条用户消息是"问答"(问句/寒暄)还是"任务"(要动手干活)。
+    问答 → 回答一次即收尾,拦写文件/跑命令;任务 → 正常用工具,绝不强制收尾。
+    跳过 harness 注入的消息,只认真正的用户输入。大小写不敏感(英文任务常以大写开头)。
+    has_progress: 会话里已经出现过产出型工具调用。此时"短且无关键词"的后续指令
+    按任务延续处理(默认兜底规则"≤40 字 → 问答"会把进行中任务的追加指令误判成寒暄)。
+    v3.3.3:无证据短句("fallback")在 agent_loop 里走软任务模式(见 _is_soft_intent),
+    本函数对它仍返回历史口径的 True,供只问"是不是问答"的调用方与存量钉使用。"""
+    text = _last_user_text(messages)
+    if text is None:
+        return False
+    if _intent_reason(text) == "qa":
+        return True
+    if _intent_reason(text) == "fallback":
+        return (not has_progress) and _INTENT_FALLBACK_QA
     return False
+
+def _is_soft_intent(messages, has_progress=False):
+    """软任务模式(v3.3.3,issue #8 一类问题的结构性修法):
+    用户这句话两边证据都没有——既不是问句/寒暄,也没有任务词/产物/"调用工具"。
+    历史行为=当问答处理:换聊天提示、卸掉全部产出工具,判错了(实际是任务)模型当轮
+    无法自救,只能答"没有写入工具"。实测又不能简单翻成任务:4B 在任务模式下对闲聊
+    每轮文字回答后被 "Continue" 推着换个说法再答,33 轮/270 秒才被重复检测拦下。
+    所以这类句子走中间道:任务提示 + 全套工具(模型自己决定要不要动手),但本轮
+    纯文字回答且还没调过工具 = 已答完,直接收尾不推 Continue。
+    有正面问答证据的("你好"/"这是什么")不在此列,照旧问答模式。"""
+    text = _last_user_text(messages)
+    return (_child_sandbox is None and text is not None and not has_progress
+            and _intent_reason(text) == "fallback" and _INTENT_FALLBACK_QA)
 
 def _task_routing_text(messages):
     """类别路由用的任务文本 = 最近一条"真实用户输入"(跳过 harness 注入消息)。
@@ -4877,7 +4958,17 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                                        # 用户最近消息是"问答"还是"任务";会话已有实际工作时
                                        # 短后续指令按任务延续(否则进行中的任务会被误判成寒暄,
                                        # 换聊天提示 + 卸掉 todo 工具 + 拦截写文件/跑命令)
-    if not qa:
+    # v3.3.3 软任务:两边都没证据的短句不按问答卸工具,按任务给全套工具,由模型自己
+    # 决定动不动手;纯文字回答且尚未调用任何工具 = 已答完,收尾不推 Continue。
+    soft = _is_soft_intent(messages, has_progress=_has_task_progress(messages))
+    if soft:
+        qa = False
+    any_tool_ran = False            # 本次运行里是否真正执行过工具(软任务收尾判据)
+    def _soft_idle():
+        """软任务且尚未执行过任何工具:交付就是对话本身,各道 finish 门禁同问答豁免;
+        模型一旦动过手(任务坐实),门禁照常生效。"""
+        return soft and not any_tool_ran
+    if not qa and not soft:
         # 并行派发 hook(harness 层;问答/子 agent/续跑一律跳过)。
         # 注意:_maybe_parallel_dispatch 自身还带 _child_sandbox 防御 + AGENT_PARALLEL
         # 显式关闭 + 无 tool 消息(续跑/恢复)+ 回执幂等四重闸门,这里不重复判断。
@@ -4900,7 +4991,10 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
         cats = None
     else:
         # 任务:按类别路由,只暴露相关工具 → prefill 更小更快
-        cats = route_categories(_task_routing_text(messages))
+        # 软任务例外:句子两边都没证据,关键词路由同样不可靠("今天天气不错"只因"天气"
+        # 落到网络类,create_file 不在下发面里)——直接给宽默认,动手权交给模型。
+        cats = ({"文件", "代码", "网络"} if soft
+                else route_categories(_task_routing_text(messages)))
         mcp_manifest()   # 预热 MCP 探测缓存(实际工具由 tools_for_categories 扁平并入)
     # 小模型协议降级(≤4B):edit_file 的 old_text 精确匹配是 2-4B 模型失败重灾区,
     # 直接持久禁用,一律用 create_file 重写;run_bash 报错附教学提示(见错误处理段)。
@@ -5252,6 +5346,8 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                     continue
                 else:
                     res = run_tool(name, args, workdir, crawl_state=_crawl)
+                    if name != "finish":       # finish 自身不算动手(门禁在它之后才判)
+                        any_tool_ran = True
                     last_sig = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
                 if name == "enable_tools":
                     # 记录 enable_tools 请求的工具名 → 下一轮 tools_for_categories 的 extra 里纳入
@@ -5277,7 +5373,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                     # 门槛属于任务模式);②门禁衡量"是否交付了任何东西",交付形态=
                     # 文件/命令(productive_used)/正文(content)/实质性 summary——
                     # 只查正文会把"把答案放进 summary"的讲解型交付误杀。
-                    if (not _FG_OFF and not qa and not productive_used
+                    if (not _FG_OFF and not qa and not _soft_idle() and not productive_used
                             and _semantically_empty(content)
                             and _semantically_empty(str(args.get("summary", "") or ""))
                             and fake_finish_warns < 2):
@@ -5307,7 +5403,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                     # python -m unittest(标准库) → 连 python 都缺则跳过不拦;
                     # 判定读 stdout+stderr 合流;拒绝词不再把路指死在 pytest,
                     # 并如实披露 3 次上限(防止小模型为"让 pytest 可用"烧光预算)。
-                    if not qa and not _FG_OFF and glob.glob(os.path.join(workdir, "test_*.py")) and test_guard_warns < 3:
+                    if not qa and not _soft_idle() and not _FG_OFF and glob.glob(os.path.join(workdir, "test_*.py")) and test_guard_warns < 3:
                         verdict, thint = _run_test_guard(workdir)
                         if verdict == "skip":
                             print(f"[{i}] 测试守护跳过:环境无 pytest/python,无法自动验证测试", flush=True)
@@ -5334,7 +5430,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                             continue
                     # 产物核对门禁:finish summary 声称的产物逐一对照 workdir,缺失则拒绝。
                     # (裸 finish 曾让模型谎报"已写入/已生成"直接收货——谎报是低分直接死因)
-                    if not qa and not _FG_OFF and finish_claim_warns < 2:
+                    if not qa and not _soft_idle() and not _FG_OFF and finish_claim_warns < 2:
                         _missing = _claimed_missing_files(str(args.get("summary","")), workdir)
                         if _missing:
                             finish_claim_warns += 1
@@ -5352,7 +5448,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                     # 真实存在。实证(WF-02 e2b):todo.json 里躺着没写的 change_log.md,
                     # summary 不提它就直接穿过了只对 summary 核对的旧门禁。按文件存在性
                     # 核对而非勾选状态——all=true 一键勾选曾被用作绕行通道。
-                    if not qa and _child_sandbox is None and not _FG_OFF and plan_gate_warns < 2:
+                    if not qa and not _soft_idle() and _child_sandbox is None and not _FG_OFF and plan_gate_warns < 2:
                         _p_missing = _plan_named_missing(workdir)
                         if _p_missing:
                             plan_gate_warns += 1
@@ -5371,7 +5467,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                     # 产物内容门禁:结构上能判死的坏产物(非法 JSON)不放行。只查
                     # "能不能解析"这一层,内容对错由评分器/用户判;存在性通过 ≠ 可用。
                     # 上限 2 次防死锁;AGENT_CONTENT_GATE=0 整体关闭(消融口)。
-                    if (not qa and _child_sandbox is None and not _FG_OFF
+                    if (not qa and not _soft_idle() and _child_sandbox is None and not _FG_OFF
                             and content_gate_warns < 2
                             and os.environ.get("AGENT_CONTENT_GATE", "1") != "0"):
                         _bad = _artifact_content_problems(workdir)
@@ -5393,7 +5489,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                     # 子 agent 豁免:单条机械任务,不维护 todo 计划(它的退出契约是
                     # 产物文件 + finish/FAILED,由派发层核对;被门禁卡住只会白白烧完
                     # 自己的预算,然后被派发层当成 timeout 回退主模型)。
-                    if not qa and _child_sandbox is None and 'finish_gate_text_only' not in _ABLATION and todo_gate_warns < 2:
+                    if not qa and not _soft_idle() and _child_sandbox is None and 'finish_gate_text_only' not in _ABLATION and todo_gate_warns < 2:
                         _t_done, _t_all = todo_progress(load_todo(workdir))
                         if _t_all and _t_done < _t_all:
                             todo_gate_warns += 1
@@ -5418,7 +5514,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                     # (提醒),不是代为校验。回注只发生一次,第二次 finish 直接
                     # 放行,否则自查-拒绝循环白烧预算。任务原文是用户给过的信息,
                     # 回注不引入任何测量侧状态。问答/子 agent 豁免(与计划门禁同款)。
-                    if not qa and _child_sandbox is None and not finish_reread_used:
+                    if not qa and not _soft_idle() and _child_sandbox is None and not finish_reread_used:
                         finish_reread_used = True
                         _orig = _task_original_text(messages)
                         if _orig:
@@ -5447,7 +5543,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                         if not STREAM:
                             print(f"[{i}] ✍ {content[:2000]}", flush=True)
                     elif not str(args.get("summary","") or "").strip() \
-                            and not qa and _child_sandbox is None and not _FG_OFF:
+                            and not qa and not _soft_idle() and _child_sandbox is None and not _FG_OFF:
                         try:
                             _wm = messages + [{"role":"tool","content":res},
                                               {"role":"user","content":
@@ -5697,8 +5793,10 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                 else:
                     last_text = content
                     repeat_count = 0
-                    if qa:
-                        # 问答:一次文字回答已足够,立即收尾,绝不再 push 继续
+                    if qa or (soft and not any_tool_ran):
+                        # 问答:一次文字回答已足够,立即收尾,绝不再 push 继续。
+                        # 软任务:模型看着全套工具仍选择纯文字回答 = 这句不需要动手;
+                        # 不收尾就会被下面的 Continue 推着换说法重答(4B 实测 33 轮)。
                         casual_force = True
                         messages.append({"role":"user","content":
                             "回答已经足够,用户是在问答。立即调用 finish 结束本轮,不要重复输出。"})

@@ -14,7 +14,7 @@ model's context needs to pay for itself elsewhere. / 大改动请先开 issue �
 加静态文本的改动必须在别处把成本省回来。
 
 - Run the tests before submitting: `python -m pytest tests/ -q`
-  (794 tests — 435 unit + 26 integration + 333 added since v1.9.1 across issue fixes (#1/#4/#6), multi-engine
+  (838 tests — 435 unit + 26 integration + 377 added since v1.9.1 across issue fixes (#1/#4/#6), multi-engine
   backends, workspace & session systems, the installer skills-path cases, the v3.0.0 platform-aware
   suite, the v3.1.1 audit fixes (parallel config passthrough,
   unattended global deny, crawl-guard byte accounting), the v3.1.3
@@ -44,11 +44,14 @@ model's context needs to pay for itself elsewhere. / 大改动请先开 issue �
   pointerized tool output, five-section compaction), and the v3.3.2
   thinking-depth suite (level truth table with legacy "1"/"0" mapping,
   per-backend dialect ladder with 400-walk and per-endpoint cache, cloud SSE
-  streaming with torn tool args and JSON fallback, ledger engine-skip);
+  streaming with torn tool args and JSON fallback, ledger engine-skip), and the v3.3.3
+  intent-detection suite (three-way intent reasons, soft-task mode for
+  evidence-free short input, make/tool-request rules, routing not narrower
+  than default);
   includes the prefill
   no-change assertion; the benchmark runners under `bench/` and `benchmarks/` are
   separate programs and are not collected by pytest). /
-  提交前请跑测试：`python -m pytest tests/ -q`（794 项——435 项单测 + 26 项集成 + v1.9.1 起新增 333 项，
+  提交前请跑测试：`python -m pytest tests/ -q`（838 项——435 项单测 + 26 项集成 + v1.9.1 起新增 377 项，
   覆盖 issue 修复（#1/#4/#6）、多引擎后端、工作区与会话系统、安装版技能路径、v3.0.0 平台感知套件、
   v3.1.1 审计修复（并行配置直通、无人值守全局拒、爬行守卫字节口径）、v3.1.3 压缩 runner 修复、
   v3.1.4 会话卫生套件（转录游标/门禁豁免/自查原文）、v3.1.6 生态兼容批
@@ -56,7 +59,7 @@ model's context needs to pay for itself elsewhere. / 大改动请先开 issue �
   v3.1.7 工具可得性套件（本轮下发视图校验/联网工具本体断网闸/远程 MCP 断网禁探）、
   v3.1.8 产物质量套件（计算型禁用话术分叉/无人值守拒绝给替代做法/finish 内容门禁/交付物语言跟任务）、
   v3.1.9 加固套件（反循环出路=拒绝话术去解锁推荐/解锁真恢复并封顶 2 次/无人值守写方向提示/stub 整链回放；读循环守卫=签名窗封禁且新区间放行/限速梯子到硬拦/越界明确信号；todo 状态加固=形状归一化+harness 状态文件写保护/出路落在 120 字符截断窗内）、
-  v3.1.10 意图安全修复（逐任务语言钉会翻转意图判定，改为静态交付物语言行；prefill 钉 1250→1319）、v3.1.11 回复语言套件（三层检测——独有文字系统/问候闭集表/fastText 句子级 0.9 严进——动态行注入，出厂钉回 1319）、v3.1.12 代理隔离套件（本地推理流量绕过系统代理/设置端点框显示真实 Ollama 地址/测试套件对机器代理状态不敏感）、v3.3.1 上下文工程套件（混合滑窗 KV 布局账本公式/AUTO 定窗地板封顶/L1 指针化/五段压缩摘要）、v3.3.2 思考深度套件（档位真值表含旧值映射/方言阶梯 400 降级与端点缓存/云端 SSE 流式含撕裂工具参数与 JSON 回落/账本引擎跳过）等，
+  v3.1.10 意图安全修复（逐任务语言钉会翻转意图判定，改为静态交付物语言行；prefill 钉 1250→1319）、v3.1.11 回复语言套件（三层检测——独有文字系统/问候闭集表/fastText 句子级 0.9 严进——动态行注入，出厂钉回 1319）、v3.1.12 代理隔离套件（本地推理流量绕过系统代理/设置端点框显示真实 Ollama 地址/测试套件对机器代理状态不敏感）、v3.3.1 上下文工程套件（混合滑窗 KV 布局账本公式/AUTO 定窗地板封顶/L1 指针化/五段压缩摘要）、v3.3.2 思考深度套件（档位真值表含旧值映射/方言阶梯 400 降级与端点缓存/云端 SSE 流式含撕裂工具参数与 JSON 回落/账本引擎跳过）、v3.3.3 意图判定套件（三态意图依据/无证据短句软任务模式/产出请求与点名工具规则/路由不窄于宽默认）等，
   含 prefill 不变式断言；`bench/` 与 `benchmarks/` 下的基准运行器是独立程序，
   不归 pytest 收集）。
 - Benchmark-related changes should keep the published protocol intact

@@ -1,5 +1,25 @@
 # Changelog
 
+## v3.3.3 (2026-12-09)
+
+Intent-detection fix — from issue #8: "use tools, make me an SVG of a pelican riding a bicycle" was classified as chat, the tools were stripped, and the model could only answer "I don't have a file-writing tool". This release changes the chat-vs-task split from **guessing right once with keywords** to **being recoverable when the guess is wrong**: detection trusts only positive evidence, and a short sentence with no evidence either way is left to the model with the full tool surface in view. **838 tests green** (794 + 44 new, double-run verified).
+
+### ✨ Added
+- **Soft-task mode (a third path for evidence-free short input)**: a short sentence (≤40 chars) that is neither a question/greeting nor carries a task word / artifact / "use tools" used to be treated as chat — chat prompt, every producing tool removed, and no way for the model to recover within the turn when the guess was wrong. It now gets the task prompt plus the broad default tool surface (files / code / web), and the model decides whether to act; a plain-text answer before any tool call counts as "answered" and ends the turn without the Continue push; a finish before any tool call is treated as conversation-delivered (finish gates exempt), and the gates come back once the model has acted.
+- **Three-way intent reason** `_intent_reason`: "task" = task evidence, "qa" = question/greeting evidence, "fallback" = no evidence on either side; `_is_qa` keeps its outward answer, soft-task is decided separately in `agent_loop`.
+
+### 🔧 Fixed
+- The class of "short task sentences classified as chat and answered with no tools" (issue #8; backend-independent, local engines hit it too): (1) an explicit tool request ("调用工具 / 使用工具 / use your tools") is a task; (2) a making verb plus an artifact noun ("做一个svg / 做个logo / 做个ppt") is a task — "做个自我介绍 / 说个笑话" carry no artifact noun and stay chat; true interrogatives in the sentence ("如何使用工具 / 怎么做一个网站") keep the chat verdict, while "吗 / 能否" are polite request forms, not questions; (3) ASCII artifact nouns get their own adjacency test (the generic `_hint_hit` `\b` sees no word boundary in "的svg").
+- The class of "a partial keyword hit is narrower than no hit" in tool routing: "帮我做个网页版贪吃蛇" matched only "网页" → web category alone, no `create_file` in the offered set; build-a-site / build-an-app targets (网页版 / 网站 / app / 小程序 / 游戏 …) now add the file and code categories.
+- The class of "chit-chat in task mode gets re-answered under the Continue push" (measured in this release's experiment, recorded here): why it is not the default — `AGENT_INTENT_SHORT=task` reproduces that control arm.
+
+### 🧱 Engineering
+- Suite 838 green, double-run verified; 44 new pins (three-way truth table / positive and negative cases for tool requests and make requests / soft-mode selection incl. child-agent and in-progress-session exclusion / loop behavior: one-turn text ending, normal continuation once the model acts, direct finish accepted, gates restored after acting, broad tool surface, switch back to plain task, positive chat still uses chat mode / routing not narrower than the broad default / full-loop replay of the issue sentence).
+- Decisive experiment on record (qwen3.5:4b local + qwen4-35b-a3b cloud; each 18 keyword-free chit-chat lines + 10 keyword-free task lines, real agent runs):
+  - chit-chat forced into task mode: the 4B answered in text every turn and was pushed by Continue to re-phrase — 33 turns / 270 s for one line before the repeat guard stopped it → flipping the default is not viable, which is what settled soft-task mode;
+  - chit-chat × soft-task: 4B 18/18, 35B 18/18 end in one turn, zero producing calls, zero files, 11 s / 12 s average (legacy chat mode: 16 s);
+  - keyword-free tasks ("来个贪吃蛇 / 整一个计算器 / 来一份会议纪要模板" …) × soft-task: 4B 8/10, 35B 9/10 deliver a file, the rest answer in text, zero timeouts, zero "no such tool"; the same lines are all classified as chat on v3.3.2.
+
 ## v3.3.2 (2026-12-09)
 
 Thinking-depth release — from a live session with the reporter's own Strata server: the thinking control was a binary switch whose cloud-side spelling was silently ignored, and cloud models never streamed. Tests: **794 green** (763 + 31 new, double-run verified).
