@@ -19,6 +19,10 @@
 - 测试套件 838 项全绿,双跑验证;新增 44 项回归钉。
 - 用对照实验定案而非拍脑袋:两个模型(本地 4B、云端 35B)× 两组无关键词句子(闲聊、任务)真实实跑——闲聊全部一轮答完、零多余动作、平均十余秒;无关键词任务绝大多数直接交付文件。把闲聊简单改成任务模式的对照臂测出明显加戏,因此未采用,数据留档在变更日志。
 
+### 🙏 致谢
+
+- 感谢 @LeftOwlRight 报告 issue #8 并提供现场信息,本版修复由此而来。
+
 **安装(Install)**
 
 - Windows:下载 `Mingbird-v3.3.3-CN-Setup.exe`(中文)或 `Mingbird-v3.3.3-EN-Setup.exe`(英文),双击安装。安装包未签名,Windows 可能弹出 SmartScreen——点"更多信息"→"仍要运行"。
@@ -50,6 +54,10 @@ The intent-detection release: the long-standing "is this chat or is this a task"
 
 - Suite 838 green, double-run verified; 44 new regression pins.
 - Settled by a controlled experiment rather than by guesswork: two models (local 4B, cloud 35B) × two keyword-free sentence groups (chit-chat, tasks), real agent runs — chit-chat all ended in one turn with zero extra actions at a ten-odd-second average; most keyword-free tasks delivered a file outright. The control arm that simply turned chit-chat into task mode showed clear over-acting and was therefore rejected; the data is on record in the changelog.
+
+### 🙏 Thanks
+
+- Thanks to @LeftOwlRight for reporting issue #8 with the details that led to this fix.
 
 **Install**
 
