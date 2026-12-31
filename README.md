@@ -166,6 +166,16 @@ MCP servers are not even assembled into the prompt (the model cannot call
 what it cannot see), and the optional cloud provider is disabled. Zero
 outbound by construction — not by policy.
 
+### Local tool-call reasoning (optional)
+
+If your OpenAI-compatible server needs its reasoning back after a tool call,
+set `"replay_reasoning": true` inside `local_backend` in `config.json`.
+This defaults to off. Mingbird only sends the server's separate
+`reasoning_content` field back to the same model and loopback endpoint
+(`127.0.0.1`, `localhost` or `::1`) during the current task. Inline
+`<think>` text is excluded. Sessions, transcripts and checkpoints omit the
+field, so a resumed task starts without it.
+
 ### Cloud model (optional)
 
 **v3.0.0: configure it in Settings.** Open **Settings → Inference engine**

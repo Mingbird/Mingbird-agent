@@ -2987,7 +2987,36 @@ def _model_can_think(model):
     return _THINK_CAP_CACHE[model]
 
 # ---------------- v1.8.0 云端 provider(OpenAI 兼容端点) ----------------
-def _cloud_to_openai_messages(messages):
+class _LocalToolTurn(dict):
+    """Only dict keys reach JSON sessions, transcripts, checkpoints and Ollama."""
+    def __init__(self, message, target, reasoning):
+        super().__init__(message)
+        self.target = target
+        self.reasoning = reasoning
+
+    def for_history(self):
+        # Leave the normalized response (including its display channel) intact.
+        fields = {k: self[k] for k in ("role", "content", "tool_calls")}
+        return _LocalToolTurn(fields, self.target, self.reasoning)
+
+
+def _end_tool_replay(messages):
+    """Interactive mode reuses this list for the next task."""
+    for i, message in enumerate(messages):
+        if isinstance(message, _LocalToolTurn):
+            messages[i] = dict(message)
+    return messages
+
+
+def _with_tool_reasoning(message, target, reasoning):
+    # Only the explicit wire field is replayable. Display text may also include inline <think>.
+    if (target and message.get("tool_calls") and isinstance(reasoning, str)
+            and reasoning.strip()):
+        return _LocalToolTurn(message, target, reasoning)
+    return message
+
+
+def _cloud_to_openai_messages(messages, *, replay_to=None):
     """ollama 形态 messages → OpenAI 形态。tool 角色按相邻 assistant.tool_calls
     顺序配对 tool_call_id(2026-09-20 探针代理同款逻辑,已实测四 harness 通)。"""
     out, last_ids, pending_ids = [], [], []
@@ -3004,6 +3033,8 @@ def _cloud_to_openai_messages(messages):
             om = {"role": "assistant", "content": m.get("content") or None}
             ids = []
             if tcs:
+                if replay_to and isinstance(m, _LocalToolTurn) and m.target == replay_to:
+                    om["reasoning_content"] = m.reasoning
                 otcs = []
                 for i, tc in enumerate(tcs):
                     fn = tc.get("function", {})
@@ -3223,7 +3254,7 @@ class _InlineThinkSplitter:
             return "", rest
         return rest, ""
 
-def _openai_normalize_message(msg):
+def _openai_normalize_message(msg, *, replay_to=None):
     """OpenAI chat.completions message → ollama /api/chat 同构形态。
     工具参数兼容 str/dict 两种回传(标准是 JSON 字符串,LM Studio 偶发已解析对象);
     解析不了的字符串包成 {"_raw": ...} 保住现场,让工具侧给可纠正的报错。"""
@@ -3253,7 +3284,7 @@ def _openai_normalize_message(msg):
             tcs.append({"id": tc.get("id"), "type": "function",
                         "function": {"name": fn.get("name"), "arguments": _a}})
         om["tool_calls"] = tcs
-    return om
+    return _with_tool_reasoning(om, replay_to, msg.get("reasoning_content"))
 
 def _openai_tc_args_from_str(s):
     """流式拼装完成的工具参数字符串 → dict(口径与 _openai_normalize_message 一致)。"""
@@ -3265,7 +3296,7 @@ def _openai_tc_args_from_str(s):
         fixed, _ = _normalize_tool_args("", s)
         return fixed if isinstance(fixed, dict) else {"_raw": s}
 
-def _openai_stream_sse(resp, on_token, on_think):
+def _openai_stream_sse(resp, on_token, on_think, *, replay_to=None):
     """消费 OpenAI 兼容 SSE 流(v3.3.2 起云端与本地 openai 路径共享,勿再分叉):
     delta.content 走行内 <think> 分流,delta.reasoning_content/reasoning 直入思考
     通道,工具增量按 index 拼装(参数字符串跨 delta 撕裂)。返回 (message, usage)。
@@ -3279,13 +3310,14 @@ def _openai_stream_sse(resp, on_token, on_think):
     if "json" in ctype.lower() and "event-stream" not in ctype.lower():
         d = json.loads(resp.read())
         ch0 = (d.get("choices") or [{}])[0]
-        om = _openai_normalize_message(ch0.get("message") or {})
+        om = _openai_normalize_message(ch0.get("message") or {}, replay_to=replay_to)
         if om["content"] and on_token:
             on_token(om["content"])
         if om.get("thinking") and on_think:
             on_think(om["thinking"])
         return om, (d.get("usage") or {})
     parts, thinks = [], []
+    reasoning = []
     splitter = _InlineThinkSplitter()
     tc_acc = {}                               # index -> {"id","name","args"}
     usage = {}
@@ -3314,6 +3346,8 @@ def _openai_stream_sse(resp, on_token, on_think):
                     if on_think: on_think(t_inc)
                     thinks.append(t_inc)
             rc = delta.get("reasoning_content") or delta.get("reasoning")
+            if replay_to and isinstance(delta.get("reasoning_content"), str):
+                reasoning.append(delta["reasoning_content"])
             if rc:
                 if on_think: on_think(rc)
                 thinks.append(rc)
@@ -3341,7 +3375,7 @@ def _openai_stream_sse(resp, on_token, on_think):
              "function": {"name": tc_acc[i]["name"],
                           "arguments": _openai_tc_args_from_str(tc_acc[i]["args"])}}
             for i in sorted(tc_acc)]
-    return m, usage
+    return _with_tool_reasoning(m, replay_to, "".join(reasoning)), usage
 
 def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
     """v2.1.1 OpenAI 兼容本地引擎调用;返回结构与 call_chat 本地路径一致。
@@ -3353,8 +3387,11 @@ def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
       index 拼装(OpenAI 流式口径,参数字符串跨 delta 撕裂)。
     ollama 专属字段(keep_alive/num_ctx/think 布尔)不适用,本路径一律不下发;
     上下文预算仍按 AGENT_CTX 在 harness 侧裁剪(与引擎无关)。"""
+    replay_to = None
+    if lb.get("replay_reasoning") is True and appconfig.is_loopback_url(lb["base_url"]):
+        replay_to = (lb["base_url"], model)
     req = {"model": model,
-           "messages": _cloud_to_openai_messages(messages),
+           "messages": _cloud_to_openai_messages(messages, replay_to=replay_to),
            "stream": bool(stream)}
     if NUM_PREDICT and NUM_PREDICT > 0:
         req["max_tokens"] = NUM_PREDICT       # -1=不限:省略字段用服务端默认
@@ -3373,7 +3410,7 @@ def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
         with resp:
             d = json.loads(resp.read())
         ch0 = (d.get("choices") or [{}])[0]
-        om = _openai_normalize_message(ch0.get("message") or {})
+        om = _openai_normalize_message(ch0.get("message") or {}, replay_to=replay_to)
         usage = d.get("usage") or {}
         res = {"model": model,
                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -3391,7 +3428,7 @@ def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
         return res
     # 流式:SSE 消费与云端共享 _openai_stream_sse(v3.3.2 起单一实现,勿分叉)
     with resp:
-        m, usage = _openai_stream_sse(resp, on_token, on_think)
+        m, usage = _openai_stream_sse(resp, on_token, on_think, replay_to=replay_to)
     return {"model": model, "message": m,
             "prompt_eval_count": usage.get("prompt_tokens"),
             "eval_count": usage.get("completion_tokens"),
@@ -3704,11 +3741,18 @@ def _estimate_tokens(text):
     except Exception:
         return len(str(text)) // 3
 
+def _message_text_tokens(m):
+    total = _estimate_tokens(str(m.get("content", "")))
+    if isinstance(m, _LocalToolTurn):
+        total += _estimate_tokens(m.reasoning)
+    return total
+
+
 def _estimate_messages_tokens(messages, tools=None):
     """估算消息+工具 schema 的总 token 数。"""
     total = 0
     for m in messages or []:
-        total += _estimate_tokens(str(m.get("content", "")))
+        total += _message_text_tokens(m)
         total += sum(len(b) for b in (m.get("images") or [])) // 4   # base64 图片按 ~4 字符/token 计入
         for tc in (m.get("tool_calls") or []):
             total += _estimate_tokens(str(tc.get("function", {}).get("name", "")))
@@ -3807,11 +3851,17 @@ def _tail_by_tokens(messages, budget_tok, min_keep):
     total = 0
     k = 0
     for m in reversed(messages[1:]):
-        total += _estimate_tokens(str(m.get("content", "")))
+        total += _message_text_tokens(m)
         k += 1
         if k >= min_keep and total >= budget_tok:
             break
     k = min(k, len(messages) - 2)   # 至少给 to_zip 留 1 条
+    # A retained result needs its assistant turn, including any local replay data.
+    start = len(messages) - k
+    while 2 < start < len(messages) and messages[start].get("role") == "tool":
+        start -= 1
+    if start < len(messages) - k and isinstance(messages[start], _LocalToolTurn):
+        return messages[start:]
     return messages[-k:]
 
 
@@ -3839,7 +3889,8 @@ def compact_history(model, messages, level=3, todo_text=None, files_text=None):
         _MAX_TOOL = 120   # 上下文内摘录长度
         out = [head]
         for i, m in enumerate(messages[1:], 1):
-            m = dict(m)
+            if not isinstance(m, _LocalToolTurn):
+                m = dict(m)
             is_recent = i >= len(messages) - 4   # 按下标判"最近",dict 拷贝后 identity 必 False
             if m.get("role") == "tool" and not is_recent:   # 旧 tool 结果处理
                 c = str(m.get("content", ""))
@@ -5553,7 +5604,10 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
             if salvaged:
                 tcs = [{"function": {"name": n, "arguments": a}} for n, a in salvaged]
                 print(f"[{i}] ⚡ 抢救到文本工具调用: {', '.join(n for n,_ in salvaged)}", flush=True)
-        if tcs: messages.append({"role":"assistant","content":content,"tool_calls":tcs})
+        if isinstance(msg, _LocalToolTurn):
+            # Keep transient turns out of the caller's list even on abort or compaction.
+            messages = [*messages, msg.for_history()]
+        elif tcs: messages.append({"role":"assistant","content":content,"tool_calls":tcs})
         else: messages.append({"role":"assistant","content":content})
         _ckpt = os.path.join(workdir,".agent_state.json")
         try:
@@ -5900,7 +5954,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                             pass
                     print("\n===== TASK COMPLETE =====", flush=True); print(res, flush=True)
                     save_session(session, messages, workdir)
-                    return messages
+                    return _end_tool_replay(messages)
                 # 重复失败检测:同工具连续失败(只有同工具成功才清零)→ 强制换策略/禁用
                 if _is_tool_error(res):
                     # 小模型教学:把 Python 代码直接喂给 cmd 是 e2b 的头号浪费
@@ -6149,7 +6203,7 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
         # 此前每轮正常问答结束都误打"MAX ITERATIONS"(假日志误导排障)。
         print("===== MAX ITERATIONS =====", flush=True)
     save_session(session, messages, workdir)
-    return messages
+    return _end_tool_replay(messages)
 
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "--run-py":
