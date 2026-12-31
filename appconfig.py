@@ -166,9 +166,12 @@ def local_backend():
     cfg = load_config().get("local_backend") or {}
     if isinstance(cfg, dict) and cfg.get("type") == "openai" \
             and str(cfg.get("base_url") or "").strip():
-        return {"type": "openai",
-                "base_url": str(cfg["base_url"]).strip().rstrip("/"),
-                "api_key": str(cfg.get("api_key") or "")}
+        backend = {"type": "openai",
+                   "base_url": str(cfg["base_url"]).strip().rstrip("/"),
+                   "api_key": str(cfg.get("api_key") or "")}
+        if cfg.get("replay_reasoning") is True and is_loopback_url(backend["base_url"]):
+            backend["replay_reasoning"] = True
+        return backend
     return {"type": "ollama"}
 
 def backend_openai():

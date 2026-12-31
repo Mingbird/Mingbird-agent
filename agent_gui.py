@@ -3630,6 +3630,9 @@ class AgentGUI:
                 else:
                     _cfg["local_backend"] = {"type": "openai", "base_url": _base,
                                              "api_key": key.get().strip()}
+                    # Never carry the opt-in over to a different endpoint.
+                    if _base == _cur_base and _lb.get("replay_reasoning") is True:
+                        _cfg["local_backend"]["replay_reasoning"] = True
             # 命令输出精简三态进 config 层(agent 子进程同源读取)
             _slim_pick = _slim_rev.get(slim_var.get(), None)
             _cfg["slim_output"] = ("auto" if _slim_pick is None
