@@ -33,9 +33,7 @@ chat and composer in the centre, and a plan drawer on the right.
   `Enter` (`Shift+Enter` for a new line; IME composition is guarded). Output streams token by token; thinking is
   visible in a collapsible block and folds away when the answer starts.
   **Stop** kills the run; **Resume** continues the interrupted task.
-- **Header pills** — model, thinking (default/on/off), online/offline, and the
-  plan chip. The plan chip only appears when the agent has a todo list; click
-  it to open the right-hand drawer with progress and the current item.
+- **Header pills** — model, thinking (default/off/low/medium/high), online/offline, **AI Studio** (direct switching & management for local image/video/TTS/STT/translation/custom AI services with inline previews), and the plan chip. The plan chip only appears when the agent has a todo list; click it to open the right-hand drawer with progress and the current item.
 - **Settings** — a modal with context window, temperature (empty = Ollama
   default), output limit, thinking selector, custom system prompt, and the
   optional **Cloud API** protocol. Prefs are stored in

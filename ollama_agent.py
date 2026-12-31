@@ -30,9 +30,10 @@
   python ollama_agent.py <model> <taskfile> <workdir> [--session NAME] [--new] [--append]
   python ollama_agent.py <model> --chat <workdir> [--session NAME]  # 交互式
 """
-import json, subprocess, os, sys, urllib.request, time, re, asyncio, glob, collections
+import json, subprocess, os, sys, urllib.request, time, re, asyncio, glob, collections, difflib
 import appconfig   # 统一配置层:Ollama 地址/路径/环境变量/模型映射,全部可配置
 import platform_profile as _pp   # v3.0.0:平台差异单一事实源(平台块/执行环境/GUI 消费)
+import local_ai   # v3.4.1:多模态本地 AI 服务注册表与执行引擎(生图/生视频/TTS/STT/翻译/自定义)
 
 # 强制 UTF-8 输出(GUI 按 UTF-8 读子进程 stdout;PyInstaller 启动默认可能是 GBK → 中文乱码)
 try:
@@ -321,6 +322,11 @@ def system_prompt():
     if _child_sandbox is None:
         base += "\n" + _pp.prompt_block(
             unattended=(os.environ.get("AGENT_UNATTENDED") == "1"))
+        # v3.4.1:仅当用户配置并启用了至少一个本地多模态 AI 服务时动态追加 1 行能力目录,
+        # 供文本大脑自主编排跨模态工作流;未配置时为空串(出厂 prefill 与无配置提示零变化)。
+        _ai_line = local_ai.configured_summary()
+        if _ai_line:
+            base += "\n" + _ai_line
     return base
 
 def _decode_console(raw):
@@ -407,7 +413,10 @@ P = lambda **kw: kw
 # 各工具必备参数(缺参报错时给模型可操作的提示)
 _REQ_ARGS = {"create_file":["path","content"],"read_file":["path"],"edit_file":["path","old","new"],
              "list_dir":["path"],"run_bash":["command"],"run_python":["code"],"append_file":["path","content"],
-             "delete_file":["path"],"todo":["action"],"skills":["action"],"finish":["summary"]}
+             "delete_file":["path"],"todo":["action"],"skills":["action"],"finish":["summary"],
+             "generate_image":["prompt"],"generate_video":["prompt"],
+             "text_to_speech":["text"],"speech_to_text":["audio_path"],
+             "translate_text":["text","target_lang"],"call_ai_service":["service"]}
 
 # ---- 消融开关(仅消融实验用;默认全开=原行为) ----
 # AGENT_ABLATION=逗号分隔的关闭清单: finish_gate, finish_gate_text_only, anti_loop,
@@ -472,8 +481,59 @@ ADVANCED_TOOLS = [
  _f("memory_store","Save an important fact to long-term memory", P(text={"type":"string"}),["text"]),
  _f("memory_recall","Retrieve facts from memory relevant to a query", P(query={"type":"string"},limit={"type":"number"}),["query"]),
  _f("mcp_call","Call a tool exposed by an MCP server", P(server={"type":"string"},tool={"type":"string"},args={"type":"object"}),["server","tool"]),
+ # v3.4.1:多模态本地 AI 编排工具(全部位于 ADVANCED_TOOLS,出厂 prefill 零增量;
+ # 允许文本大模型作为大脑按需调度本地生图/生视频/TTS音频/STT转写/翻译/自定义 AI 服务)
+ _f("list_ai_services","List configured local AI services (image/video/tts/stt/translate/custom) and defaults", P(kind={"type":"string"}),[]),
+ _f("generate_image","Generate an image using a configured local image AI service (ComfyUI/sd-server/Forge) and save to workspace", P(prompt={"type":"string"},output_path={"type":"string"},service={"type":"string"},negative_prompt={"type":"string"},width={"type":"number"},height={"type":"number"},steps={"type":"number"},seed={"type":"number"},image_path={"type":"string"}),["prompt"]),
+ _f("generate_video","Generate a video using a configured local video AI service (ComfyUI Wan2.2/LTX/Hunyuan or OpenAI-compat) and save to workspace", P(prompt={"type":"string"},output_path={"type":"string"},service={"type":"string"},image_path={"type":"string"},duration={"type":"number"},width={"type":"number"},height={"type":"number"},fps={"type":"number"},seed={"type":"number"}),["prompt"]),
+ _f("text_to_speech","Synthesize speech audio (TTS) via a configured local TTS service (Kokoro/Speaches/CosyVoice/Fish-Speech) and save to workspace", P(text={"type":"string"},output_path={"type":"string"},service={"type":"string"},voice={"type":"string"},speed={"type":"number"},format={"type":"string"}),["text"]),
+ _f("speech_to_text","Transcribe an audio file in workspace to text via a local STT service (Speaches/Whisper/built-in Sherpa)", P(audio_path={"type":"string"},service={"type":"string"},language={"type":"string"}),["audio_path"]),
+ _f("translate_text","Translate text via a configured local translation service (LibreTranslate/DeepLX/local translation LLM)", P(text={"type":"string"},target_lang={"type":"string"},source_lang={"type":"string"},service={"type":"string"},output_path={"type":"string"}),["text","target_lang"]),
+ _f("call_ai_service","Invoke any configured local AI service by id or name (supports custom services and switching engines mid-workflow)", P(service={"type":"string"},prompt={"type":"string"},input_text={"type":"string"},input_file={"type":"string"},output_path={"type":"string"},params={"type":"object"}),["service"]),
 ]
 TOOLS = CORE_TOOLS  # 默认核心;enable_tools 后追加
+
+# v3.4.1:工具参数键别名归一(小模型常把 path 写成 file_path、old 写成 old_string、
+# command 写成 cmd;仅在规范键缺失时静默补齐,零 prefill 成本显著降低机械重试)
+_PARAM_ALIASES = {
+    "create_file":    {"file_path": "path", "filepath": "path", "filename": "path", "file": "path", "text": "content"},
+    "read_file":      {"file_path": "path", "filepath": "path", "filename": "path", "file": "path",
+                       "start": "start_line", "end": "end_line", "offset": "start_line"},
+    "edit_file":      {"file_path": "path", "filepath": "path", "filename": "path", "file": "path",
+                       "old_text": "old", "old_string": "old", "old_str": "old", "search": "old", "target": "old",
+                       "new_text": "new", "new_string": "new", "new_str": "new", "replacement": "new"},
+    "append_file":    {"file_path": "path", "filepath": "path", "filename": "path", "text": "content"},
+    "delete_file":    {"file_path": "path", "filepath": "path", "filename": "path"},
+    "list_dir":       {"dir": "path", "directory": "path", "folder": "path"},
+    "search_files":   {"dir": "path", "directory": "path", "query": "pattern", "regex": "pattern", "text": "pattern"},
+    "run_bash":       {"cmd": "command"},
+    "run_python":     {"script": "code", "python": "code"},
+    "text_to_speech": {"input": "text", "prompt": "text", "path": "output_path"},
+    "speech_to_text": {"path": "audio_path", "file_path": "audio_path", "file": "audio_path", "input_file": "audio_path"},
+    "generate_image": {"path": "output_path", "output": "output_path"},
+    "generate_video": {"path": "output_path", "output": "output_path"},
+    "translate_text": {"input": "text", "target": "target_lang", "source": "source_lang", "to": "target_lang"},
+}
+
+def _normalize_param_keys(name, args):
+    """缺规范键时按别名表归一(已有规范键绝不覆盖)。"""
+    if not isinstance(args, dict):
+        return args
+    amap = _PARAM_ALIASES.get(name)
+    if not amap:
+        return args
+    out = dict(args)
+    for alias, canon in amap.items():
+        if canon not in out and alias in out:
+            out[canon] = out.pop(alias)
+    return out
+
+# 规范工具声明序(v3.4.1 KV-cache 前缀稳定性:跨轮按固定顺序下发工具 schema,
+# 避免 set 顺序抖动导致 llama-server/Ollama 整段 prefix cache 失效重算)
+_CANONICAL_TOOL_ORDER = {
+    d["function"]["name"]: idx
+    for idx, d in enumerate(CORE_TOOLS + ADVANCED_TOOLS)
+}
 
 # ---------------- v3.0.0 工具参数类型校正(PydanticAI 式校验回喂) ----------------
 # 小模型常把 number/boolean 参数传成字符串(todo index="1"/done="true",Cline ollama
@@ -725,6 +785,8 @@ _CATEGORY_TOOLS = {
     "网络": ["web_search", "web_fetch", "web_search_multi", "batch_tools"],
     "记忆": ["memory_store", "memory_recall"],
     "MCP":  ["mcp_call"],
+    "多模态": ["list_ai_services", "generate_image", "generate_video",
+               "text_to_speech", "speech_to_text", "translate_text", "call_ai_service"],
 }
 _CAT_KEYWORDS = {
     "代码": ("写", "代码", "程序", "脚本", "运行", "bash", "python", "编译", "函数", "模块",
@@ -734,6 +796,9 @@ _CAT_KEYWORDS = {
     "网络": ("搜索", "查", "调研", "网络", "网页", "资料", "新闻", "天气", "在线", "下载", "研究"),
     "记忆": ("记住", "回忆", "记忆", "存档", "之前"),
     "MCP":  ("mcp", "外部工具", "工具服务", "插件", "服务器", "api", "数据库"),
+    "多模态": ("生图", "画图", "画一", "配图", "插画", "海报", "生视频", "视频", "动画",
+               "配音", "朗读", "语音合成", "tts", "stt", "转写", "音频", "翻译",
+               "comfyui", "image", "video", "speech", "audio", "translate", "ai服务", "工作流"),
 }
 
 _BUILD_TARGETS = ("网页版", "网站", "网页游戏", "游戏", "app", "小程序", "页面", "html", "前端",
@@ -741,14 +806,23 @@ _BUILD_TARGETS = ("网页版", "网站", "网页游戏", "游戏", "app", "小�
 def route_categories(text):
     """任务描述 → 相关类别集合。分类不确定时加载宽默认(文件+代码+网络),宁可多不可少。"""
     cats = set()
+    low = (text or "").lower()
     for cat, kws in _CAT_KEYWORDS.items():
+        if cat == "多模态":
+            # 仅当本机实际配置了扩展 AI 服务时才路由进多模态工具,
+            # 未配置用户保持与历史版本完全一致的工具面与零额外 token 开销。
+            if local_ai.has_any_service() and any(k in low for k in kws):
+                cats.add(cat)
+            continue
         if any(k in text for k in kws):
             cats.add(cat)
     if "代码" in cats:
         cats.add("文件")   # 写代码必然要建/改文件
+    if "多模态" in cats:
+        cats.update(("文件", "代码"))   # 多模态工作流常需写脚本/拼装媒体产物
     # issue #8:"帮我做个网页版贪吃蛇"只命中"网页"→仅网络类,工具面里没有 create_file,
     # 比完全没命中(宽默认)还窄。带建站/建应用类目标词=要落文件+跑命令,补齐。
-    if cats and any(k in text.lower() for k in _BUILD_TARGETS):
+    if cats and any(k in low for k in _BUILD_TARGETS):
         cats.update(("文件", "代码"))
     if not cats:
         cats = {"文件", "代码", "网络"}
@@ -756,7 +830,8 @@ def route_categories(text):
 
 def tools_for_categories(cats, active=None, extra=None):
     """按类别过滤工具定义(只暴露相关工具 → prefill 更小 → 更快)。
-    自动启用该类别的工具(替代手动 enable_tools)。extra=模型 enable_tools 补充的工具名。"""
+    自动启用该类别的工具(替代手动 enable_tools)。extra=模型 enable_tools 补充的工具名。
+    v3.4.1:内置工具按声明序输出、MCP 工具按名字排序,确保跨轮工具前缀稳定(KV 缓存命中)。"""
     active = active if active is not None else _active_tools
     avail = {t["function"]["name"]: t for t in CORE_TOOLS + ADVANCED_TOOLS}
     names = set(_BASE_TOOLS)
@@ -766,11 +841,18 @@ def tools_for_categories(cats, active=None, extra=None):
         names.update(extra)
     names -= _disabled_tools   # 被禁用的工具不再装配(否则每轮按类别还原)
     active_names = {t["function"]["name"] for t in active}
-    for n in names:
+    for n in sorted(names, key=lambda k: _CANONICAL_TOOL_ORDER.get(k, 9999)):
         if n in avail and n not in active_names:
             active.append(avail[n])
-    result = [t for t in active if t["function"]["name"] in names]
-    result += mcp_tool_defs(cats, extra=extra)   # 扁平并入该类别下的 MCP 工具(真实工具,模型直接调用)
+    result = sorted(
+        [t for t in active if t["function"]["name"] in names],
+        key=lambda t: _CANONICAL_TOOL_ORDER.get(t["function"]["name"], 9999),
+    )
+    mcp_defs = sorted(
+        mcp_tool_defs(cats, extra=extra),
+        key=lambda t: str(t.get("function", {}).get("name", "")),
+    )
+    result += mcp_defs   # 扁平并入该类别下的 MCP 工具(真实工具,模型直接调用)
     return _filter_offline_tools(result)
 
 # ---------------- 记忆 ----------------
@@ -2247,6 +2329,113 @@ def _normalize_tool_args(name, raw):
 
 _HARNESS_STATE = {"todo.json", ".agent_state.json"}
 
+
+def _apply_smart_edit(content, old_raw, new_raw):
+    """v3.4.1 四级容错 edit_file 匹配引擎(解决本地小模型头号机械失败:空白/缩进/CRLF 漂移)。
+    阶梯:
+      1. exact      — 原样精确子串匹配(不破坏源码里字面 \\n / \\t 转义);
+      2. unescaped  — 转义展开与 CRLF/LF 归一匹配(保留文件原有换行符);
+      3. whitespace — 行尾空白剥离 / 缩进容错唯一匹配(自动按目标块缩进差重排 new);
+      4. fuzzy      — 高置信唯一行块 difflib 匹配(>=2 行, 相似度>=0.85 且与次优拉差>=0.08)。
+    返回 (updated_text 或 None, match_mode, diagnostic_str)。歧义绝不盲改。"""
+    if not old_raw:
+        return None, "", "old 文本为空"
+    eol = "\r\n" if "\r\n" in content and content.count("\r\n") >= content.count("\n") / 2 else "\n"
+    # Stage 1: 原样精确匹配(修旧版无条件 .replace("\\n","\n") 误伤字面转义的 bug)
+    if old_raw in content:
+        return content.replace(old_raw, new_raw, 1), "exact", ""
+
+    # Stage 2: 换行归一 + 常见转义展开(仅在 Stage 1 未命中时触发)
+    c_lf = content.replace("\r\n", "\n")
+    o_lf = old_raw.replace("\r\n", "\n")
+    n_lf = new_raw.replace("\r\n", "\n")
+    if o_lf in c_lf:
+        out = c_lf.replace(o_lf, n_lf, 1)
+        return (out.replace("\n", "\r\n") if eol == "\r\n" else out), "crlf容错", ""
+
+    o_un = o_lf.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+    n_un = n_lf.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+    if o_un != o_lf and o_un in c_lf:
+        out = c_lf.replace(o_un, n_un, 1)
+        return (out.replace("\n", "\r\n") if eol == "\r\n" else out), "转义容错", ""
+
+    # 下面两级按行处理(使用 LF 视图,写回时还原 eol)
+    src_lines = c_lf.splitlines(keepends=False)
+    old_cand = o_un if ("\n" in o_un and "\n" not in o_lf) else o_lf
+    new_cand = n_un if ("\n" in o_un and "\n" not in o_lf) else n_lf
+    old_lines = old_cand.splitlines(keepends=False)
+    new_lines = new_cand.splitlines(keepends=False)
+    if not old_lines or not src_lines:
+        return None, "", f"文件开头预览: {content[:180].replace(chr(10), '↵')}"
+    m = len(old_lines)
+    trailing_nl = c_lf.endswith("\n")
+
+    def _finish_lines(lines_out, mode_label):
+        joined = "\n".join(lines_out) + ("\n" if trailing_nl else "")
+        return (joined.replace("\n", "\r\n") if eol == "\r\n" else joined), mode_label, ""
+
+    # Stage 3a: 行尾空白归一(rstrip)唯一匹配
+    old_rt = [ln.rstrip() for ln in old_lines]
+    hits_rt = [i for i in range(len(src_lines) - m + 1)
+               if [src_lines[i + k].rstrip() for k in range(m)] == old_rt]
+    if len(hits_rt) == 1:
+        i = hits_rt[0]
+        return _finish_lines(src_lines[:i] + new_lines + src_lines[i + m:], "行尾空白容错")
+
+    # Stage 3b: 缩进容错(strip)唯一匹配 + 按公共缩进差重排 new
+    old_st = [ln.strip() for ln in old_lines]
+    if any(old_st):
+        hits_st = [i for i in range(len(src_lines) - m + 1)
+                   if [src_lines[i + k].strip() for k in range(m)] == old_st]
+        if len(hits_st) == 1:
+            i = hits_st[0]
+            def _min_indent(ls):
+                inds = [len(x) - len(x.lstrip(" \t")) for x in ls if x.strip()]
+                return min(inds) if inds else 0
+            # 取目标块首条非空行的实际前导空白作为基准缩进
+            first_non = next((k for k in range(m) if src_lines[i + k].strip()), 0)
+            src_ind = src_lines[i + first_non][:len(src_lines[i + first_non]) - len(src_lines[i + first_non].lstrip(" \t"))]
+            old_base = _min_indent(old_lines)
+            new_base = _min_indent(new_lines)
+            reind = []
+            for ln in new_lines:
+                if not ln.strip():
+                    reind.append("")
+                else:
+                    cur_i = len(ln) - len(ln.lstrip(" \t"))
+                    rel = max(0, cur_i - min(old_base, new_base))
+                    reind.append(src_ind + (" " * rel) + ln.lstrip(" \t"))
+            return _finish_lines(src_lines[:i] + reind + src_lines[i + m:], "缩进容错")
+        if len(hits_st) > 1:
+            loc = ", ".join(f"L{h+1}-L{h+m}" for h in hits_st[:4])
+            return None, "", f"缩进容错命中 {len(hits_st)} 处歧义位置({loc}),请增加上下文行以唯一匹配"
+
+    # Stage 4: 高置信唯一行块模糊匹配(>=2 行, 相似度>=0.85 且与次优拉差>=0.08)
+    scored = []
+    if m <= len(src_lines):
+        old_joined = "\n".join(old_st)
+        for i in range(len(src_lines) - m + 1):
+            win = "\n".join(src_lines[i + k].strip() for k in range(m))
+            ratio = difflib.SequenceMatcher(None, old_joined, win).ratio()
+            scored.append((ratio, i))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        if m >= 2 and scored:
+            best_r, best_i = scored[0]
+            second_r = scored[1][0] if len(scored) > 1 else 0.0
+            if best_r >= 0.85 and (best_r - second_r) >= 0.08:
+                return _finish_lines(src_lines[:best_i] + new_lines + src_lines[best_i + m:],
+                                     f"模糊容错({best_r:.2f})")
+
+    # 失败诊断:给出最接近区域的行号与真实内容片段(而非盲目截文件前 200 字)
+    if scored and scored[0][0] >= 0.35:
+        best_r, best_i = scored[0]
+        s0 = max(0, best_i - 1)
+        s1 = min(len(src_lines), best_i + m + 1)
+        snippet = "\n".join(f"  L{k+1}: {src_lines[k][:120]}" for k in range(s0, s1))
+        return None, "", f"最近似位置 L{best_i+1}-L{best_i+m} (相似度 {best_r:.2f}):\n{snippet}"
+    preview = content[:200].replace("\n", "↵")
+    return None, "", f"文件开头预览: {preview}..."
+
 def run_tool(name, args, workdir, crawl_state=None):
     """源级 microcompact 出口(B1,2026-11-29 实跑迭代):所有工具结果统一过
     _cap_tool_result——超预算输出在源头被摘录+指针化,模型永远不接收会撑爆
@@ -2319,6 +2508,8 @@ def _run_tool_impl(name, args, workdir, crawl_state=None):
         }
         if name in _TOOL_ALIASES:
             name = _TOOL_ALIASES[name]
+        # v3.4.1:参数键别名归一(file_path→path, old_string→old, cmd→command 等)
+        args = _normalize_param_keys(name, args)
         # v3.0.0:参数类型校正(字符串数字/布尔→真类型),错型给结构化反馈
         args, _tc_err = _coerce_args(name, args)
         if _tc_err:
@@ -2471,7 +2662,11 @@ def _run_tool_impl(name, args, workdir, crawl_state=None):
             (_BATCH_CRAWL if crawl_state is None else crawl_state)[_ck] = _c
             return body + meta
         if name=="edit_file":
-            p=os.path.join(workdir,args["path"]); s=read_text(p)
+            p=os.path.join(workdir,args["path"])
+            try:
+                s = open(p, encoding="utf-8", errors="replace", newline="").read()
+            except Exception:
+                s = read_text(p)
             # 编辑前备份 .bak,模型改坏文件时可回滚
             try:
                 if os.path.exists(p):
@@ -2479,15 +2674,14 @@ def _run_tool_impl(name, args, workdir, crawl_state=None):
                     _sh.copy2(p, p + ".bak")
             except Exception:
                 pass
-            old = str(args["old"]).replace("\\n","\n").replace("\\t","\t").replace('\\"','"')
-            new = str(args["new"]).replace("\\n","\n").replace("\\t","\t").replace('\\"','"')
-            if old not in s:
-                preview = s[:200].replace("\n","↵")
-                return (f"[edit failed: old text not found. 文件开头预览: {preview}...] "
-                        f"请 read_file 查看全文,构造精确匹配的 old 文本,或改用 create_file 整体重写。")
-            open(p,"w",encoding="utf-8").write(s.replace(old,new,1))
+            updated, match_mode, diag = _apply_smart_edit(s, str(args["old"]), str(args["new"]))
+            if updated is None:
+                return (f"[edit failed: old text not found ({diag})] "
+                        f"请根据上方行号片段修正 old 文本,或改用 create_file 整体重写。")
+            open(p,"w",encoding="utf-8",newline="").write(updated)
             fixed = _auto_repair(p)
-            tag = "已备份+自动修复转义" if fixed else "已备份"
+            extra_tag = f"·{match_mode}" if match_mode and match_mode != "exact" else ""
+            tag = ("已备份+自动修复转义" if fixed else "已备份") + extra_tag
             return f"[edited {args['path']} ({tag}),.bak 备份可用]"
         if name=="append_file":
             p=os.path.join(workdir,args["path"]); open(p,"a",encoding="utf-8").write(args["content"])
@@ -2514,18 +2708,47 @@ def _run_tool_impl(name, args, workdir, crawl_state=None):
             d=os.path.join(workdir,args.get("path","."))
             return "\n".join(sorted(os.listdir(d))) if os.path.isdir(d) else f"[not a dir: {d}]"
         if name=="search_files":
-            d=os.path.join(workdir,args["path"]); pat=re.compile(args["pattern"])
-            out=[]
-            for root,_,files in os.walk(d):
-                for f in files[:200]:
-                    fp=os.path.join(root,f)
-                    try:
-                        for i,line in enumerate(open(fp,encoding="utf-8",errors="ignore"),1):
-                            if pat.search(line): out.append(f"{os.path.relpath(fp,d)}:{i}: {line.strip()[:100]}")
-                            if len(out)>=20: break
-                    except Exception: pass
-                    if len(out)>=20: break
-                if len(out)>=20: break
+            d=os.path.join(workdir,args.get("path") or ".")
+            raw_pat = str(args["pattern"])
+            try:
+                pat = re.compile(raw_pat)
+            except re.error:
+                pat = re.compile(re.escape(raw_pat))
+            def _scan_dir(rx):
+                hits = []
+                if os.path.isfile(d):
+                    for i, line in enumerate(open(d, encoding="utf-8", errors="ignore"), 1):
+                        if rx.search(line):
+                            hits.append(f"{os.path.basename(d)}:{i}: {line.strip()[:120]}")
+                        if len(hits) >= 30:
+                            break
+                    return hits
+                for root, dirs, files in os.walk(d):
+                    # 允许显式搜索 .mingbird/scratch(C档指针化输出 grep-first 回捞),
+                    # 默认遍历工作区时跳过 .git/__pycache__ 等噪声目录
+                    dirs[:] = [x for x in dirs if x not in (".git", "__pycache__", "node_modules")]
+                    for f in files[:200]:
+                        fp = os.path.join(root, f)
+                        try:
+                            for i, line in enumerate(open(fp, encoding="utf-8", errors="ignore"), 1):
+                                if rx.search(line):
+                                    hits.append(f"{os.path.relpath(fp, d)}:{i}: {line.strip()[:120]}")
+                                if len(hits) >= 30:
+                                    break
+                        except Exception:
+                            pass
+                        if len(hits) >= 30:
+                            break
+                    if len(hits) >= 30:
+                        break
+                return hits
+            out = _scan_dir(pat)
+            if not out and not (pat.flags & re.IGNORECASE):
+                # 大小写敏感无命中时自动回退大小写不敏感(小模型常写错符号大小写)
+                try:
+                    out = _scan_dir(re.compile(raw_pat, re.IGNORECASE))
+                except re.error:
+                    out = _scan_dir(re.compile(re.escape(raw_pat), re.IGNORECASE))
             return "\n".join(out) or "(no matches)"
         if name=="run_python":
             # v1.9.1:冻结解释器直跑 Python(用户机器无需装 Python)。
@@ -2683,6 +2906,45 @@ def _run_tool_impl(name, args, workdir, crawl_state=None):
         if name=="skills":
             return list_skills(workdir) if args.get("action","list")=="list" else load_skill(args.get("name",""), workdir)
         if name=="mcp_call": return mcp_call(args["server"], args["tool"], args.get("args",{}))
+        if name=="list_ai_services":
+            svcs = local_ai.public_services(kind=(args.get("kind") or None))
+            if not svcs:
+                return ("[当前未配置扩展本地 AI 服务。用户可在桌面「AI 工坊 → 服务管理」或 "
+                        "~/.ollama_agent/config.json 的 ai_services 字段中添加生图/生视频/TTS/STT/翻译/自定义服务。"
+                        "注:STT 语音转写默认支持内置 Sherpa-ONNX 离线转写 WAV。]")
+            lines = []
+            for s in svcs:
+                mark = "★默认" if s.get("is_default") else ""
+                st = "启用" if s.get("enabled") else "停用"
+                lines.append(
+                    f"- {s['id']} | {s['name']} | kind={s['kind']} | protocol={s['protocol']} "
+                    f"| model={s.get('model') or '-'} | {st} {mark}".strip())
+            return "已配置的本地/扩展 AI 服务:\n" + "\n".join(lines)
+        if name in ("generate_image", "generate_video", "text_to_speech",
+                    "speech_to_text", "translate_text", "call_ai_service"):
+            kind_map = {
+                "generate_image": "image",
+                "generate_video": "video",
+                "text_to_speech": "tts",
+                "speech_to_text": "stt",
+                "translate_text": "translate",
+                "call_ai_service": None,
+            }
+            # 校验必填参数以触发统一 KeyError 缺参引导
+            for rk in _REQ_ARGS.get(name, []):
+                _ = args[rk]
+            params = dict(args)
+            svc_ref = params.pop("service", None)
+            extra_params = params.pop("params", None)
+            if isinstance(extra_params, dict):
+                for ek, ev in extra_params.items():
+                    params.setdefault(ek, ev)
+            try:
+                res = local_ai.invoke_service(
+                    kind=kind_map[name], service_ref=svc_ref, workdir=workdir, **params)
+                return local_ai.format_result_for_agent(res)
+            except local_ai.LocalAIError as le:
+                return f"[tool error: {le}]"
         if name=="enable_tools": return enable_advanced_tools(args.get("tools",[]))
         if name=="finish": return "[TASK_COMPLETE] " + args.get("summary","")
     except KeyError as e:
@@ -2895,7 +3157,9 @@ def _call_cloud(cloud, model, messages, tools, stream, on_token, on_think):
            "message": om, "done": True,
            "done_reason": "tool_calls" if om.get("tool_calls") else "stop",
            "prompt_eval_count": usage.get("prompt_tokens"),
-           "eval_count": usage.get("completion_tokens")}
+           "eval_count": usage.get("completion_tokens"),
+           "cached_prompt_tokens": ((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                                    or usage.get("prompt_cache_hit_tokens"))}
     return res
 
 # ---------------- v2.1.1 OpenAI 兼容本地引擎(LM Studio / llama.app / llama-server / Jan / vLLM) ----------------
@@ -2976,10 +3240,14 @@ def _openai_normalize_message(msg):
             fn = tc.get("function") or {}
             _a = fn.get("arguments")
             if isinstance(_a, str):
-                try:
-                    _a = json.loads(_a) if _a.strip() else {}
-                except Exception:
-                    _a = {"_raw": _a}
+                if not _a.strip():
+                    _a = {}
+                else:
+                    try:
+                        _a = json.loads(_a)
+                    except Exception:
+                        _fixed, _ = _normalize_tool_args(fn.get("name", ""), _a)
+                        _a = _fixed if isinstance(_fixed, dict) else {"_raw": _a}
             elif not isinstance(_a, dict):
                 _a = {}
             tcs.append({"id": tc.get("id"), "type": "function",
@@ -2989,10 +3257,13 @@ def _openai_normalize_message(msg):
 
 def _openai_tc_args_from_str(s):
     """流式拼装完成的工具参数字符串 → dict(口径与 _openai_normalize_message 一致)。"""
+    if not s or not s.strip():
+        return {}
     try:
-        return json.loads(s) if s.strip() else {}
+        return json.loads(s)
     except Exception:
-        return {"_raw": s}
+        fixed, _ = _normalize_tool_args("", s)
+        return fixed if isinstance(fixed, dict) else {"_raw": s}
 
 def _openai_stream_sse(resp, on_token, on_think):
     """消费 OpenAI 兼容 SSE 流(v3.3.2 起云端与本地 openai 路径共享,勿再分叉):
@@ -3110,7 +3381,9 @@ def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
                "done_reason": ch0.get("finish_reason")
                               or ("tool_calls" if om.get("tool_calls") else "stop"),
                "prompt_eval_count": usage.get("prompt_tokens"),
-               "eval_count": usage.get("completion_tokens")}
+               "eval_count": usage.get("completion_tokens"),
+               "cached_prompt_tokens": ((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                                        or usage.get("prompt_cache_hit_tokens"))}
         if om["content"] and on_token:
             on_token(om["content"])
         if om.get("thinking") and on_think:
@@ -3121,7 +3394,9 @@ def _call_openai_local(lb, model, messages, tools, stream, on_token, on_think):
         m, usage = _openai_stream_sse(resp, on_token, on_think)
     return {"model": model, "message": m,
             "prompt_eval_count": usage.get("prompt_tokens"),
-            "eval_count": usage.get("completion_tokens")}
+            "eval_count": usage.get("completion_tokens"),
+            "cached_prompt_tokens": ((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                                     or usage.get("prompt_cache_hit_tokens"))}
 
 def probe_openai_backend(lb=None, timeout=3):
     """探测 OpenAI 兼容引擎是否就绪(GET /models)。启动自检/报错文案用。"""
@@ -3939,7 +4214,8 @@ _QA_HINTS = ("什么","怎么","为什么","如何","解释","说明","介绍","
              # English question patterns
              "what is ", "what are ", "how do i", "how does ", "why is ", "why does ",
              "can you explain", "tell me about", "who is ", "when was ")
-_MUTATE = ("create_file","edit_file","append_file","delete_file","run_bash")
+_MUTATE = ("create_file","edit_file","append_file","delete_file","run_bash",
+           "generate_image","generate_video","text_to_speech","call_ai_service")
 # 无证据短句的兜底走向:qa=软任务模式(出厂默认,见 _is_soft_intent),task=纯任务模式
 # (实验对照臂:实测 4B 对闲聊 33 轮/270 秒加戏,故不作默认)。AGENT_INTENT_SHORT 可翻,
 # 两臂走同一份代码。
@@ -3956,12 +4232,12 @@ _TOOL_REQUEST = ("调用工具", "使用工具", "用工具", "调用一下工�
                  "call tools", "call the tool", "call a tool")
 _MAKE_VERBS = ("做", "画", "绘制", "制作", "生成", "设计", "编写", "开发", "创建",
                "build", "make", "create", "draw", "design", "generate", "implement", "develop")
-_ARTIFACT_NOUNS = ("svg", "png", "jpg", "jpeg", "gif", "html", "css", "js", "py", "json", "csv",
+_ARTIFACT_NOUNS = ("svg", "png", "jpg", "jpeg", "gif", "webp", "html", "css", "js", "py", "json", "csv",
                   "xml", "sql", "yaml", "yml", "md", "txt", "pdf", "docx", "doc", "xlsx", "pptx",
-                  "zip", "mp3", "mp4", "logo", "app", "bot", "ppt", "excel",
-                  "文件", "网页", "网站", "页面", "海报", "图标", "表情包", "图片", "照片", "插图",
+                  "zip", "mp3", "wav", "mp4", "webm", "logo", "app", "bot", "ppt", "excel",
+                  "文件", "网页", "网站", "页面", "海报", "图标", "表情包", "图片", "照片", "插图", "插画",
                   "表格", "文档", "幻灯片", "图表", "程序", "脚本", "应用", "小程序", "游戏", "软件",
-                  "按钮", "动画", "视频", "音频", "名片", "简历", "贺卡", "模板", "报表", "计算器",
+                  "按钮", "动画", "视频", "音频", "配音", "语音", "名片", "简历", "贺卡", "模板", "报表", "计算器",
                   "时钟", "爬虫", "插件", "机器人", "思维导图", "流程图", "架构图", "示意图")
 _INTERROG = ("什么", "为什么", "为何", "如何", "怎么", "怎样", "区别", "原理", "谁", "哪", "多少", "几",
              "what is ", "what are ", "how do i", "how does ", "how to ", "why is ", "why does ",
@@ -4286,52 +4562,107 @@ def _parse_func_call_expr(c):
             return None
     return [(name, args)]
 
+def _parse_xml_function_calls(c):
+    """v3.4.1:解析 Qwen3/3.5/3.6/3-Coder 与 llama-server 偶发泄漏的 XML 函数标签:
+    <function=name><parameter=key>value</parameter></function>（可嵌套于 <tool_call>）。
+    只接受已知内置工具或带点号的 MCP 工具名,防止误伤普通 HTML/XML 正文。"""
+    if "<function=" not in c:
+        return []
+    calls = []
+    for fm in re.finditer(r"<function=([a-zA-Z_][a-zA-Z0-9_.]*)>(.*?)</function>", c, re.S):
+        fname = fm.group(1).strip()
+        if fname not in _KNOWN_TOOL_NAMES and "." not in fname:
+            continue
+        body = fm.group(2)
+        args = {}
+        for pm in re.finditer(r"<parameter=([a-zA-Z_][a-zA-Z0-9_]*)>(.*?)</parameter>", body, re.S):
+            k = pm.group(1).strip()
+            v = pm.group(2)
+            # 去掉首尾各一个由格式化引入的换行(保留内部缩进与多行代码)
+            if v.startswith("\n"):
+                v = v[1:]
+            if v.endswith("\n"):
+                v = v[:-1]
+            args[k] = v
+        calls.append((fname, args))
+    return calls
+
+
+def _extract_json_calls_from_block(block):
+    """把单个 JSON 文本块(允许轻微语法修复)解析为 [(name, args), ...]。"""
+    b = (block or "").strip()
+    if not b:
+        return []
+    data = None
+    if b.startswith(("{", "[")):
+        try:
+            data = json.loads(b)
+        except Exception:
+            if b.startswith("{"):
+                fixed, _ = _normalize_tool_args("", b)
+                if isinstance(fixed, dict):
+                    data = fixed
+    if data is None:
+        return []
+    items = data if isinstance(data, list) else [data]
+    if not isinstance(items, list):
+        return []
+    calls = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if "name" in it and ("arguments" in it or "parameters" in it):
+            raw_a = it.get("arguments") if "arguments" in it else it.get("parameters")
+            if isinstance(raw_a, str):
+                fixed, _ = _normalize_tool_args(str(it["name"]), raw_a)
+                raw_a = fixed if isinstance(fixed, dict) else {}
+            calls.append((it["name"], raw_a if isinstance(raw_a, dict) else {}))
+        elif len(it) == 1:
+            name = next(iter(it)); v = it[name]
+            if isinstance(v, dict):
+                calls.append((name, v))
+    return calls
+
+
 def try_parse_tool_calls(content):
     """小模型常把工具调用写成文本 JSON 而非 tool_call(格式泄漏)。尝试解析成工具调用。
     支持: {"todo": {...}} / {"name":"todo","arguments":{...}} / [{"todo":{...}},...]
-          占位符引号函数式: finish(summary:<|"|>...<|"|>)——小模型偶发把字符串引号写成
-          tokenizer 占位符,打崩 ollama 原生解析后调用被当纯文本,无反馈重复到收尾
-          (e2b WF-13 实锤)。
-          整段函数调用表达式: finish(summary="0")——普通/单引号形态,见
-          _parse_func_call_expr(e2b GAIA L1-05 实锤)。归一化成真实调用,走常规门禁
-          (假完成/产物核对)给纠正反馈。
-          围栏/标签壳(2026-10-07 补,社区问 little-coder 语法宽容时对齐):调用被
-          包进 ```json 围栏或 <tool_call> 标签时先剥壳再解析(多块围栏取首个——
-          多块泄漏在本地 288 格未观测到,不扩展)。
+          多块 <tool_call>...</tool_call> (v3.4.1:提取全部块,不再丢失 2..N);
+          XML 函数式 <function=name><parameter=k>v</parameter></function> (v3.4.1);
+          占位符引号函数式: finish(summary:<|"|>...<|"|>);
+          整段函数调用表达式: finish(summary="0");
+          围栏/标签壳 ```json / <tool_call> 内含轻微坏 JSON 的自动修复。
     返回 [(name, args), ...] 或 None。"""
-    c = content.strip()
-    if not c.startswith(("{", "[")):
-        if "<tool_call>" in c:
-            _t = re.search(r"<tool_call>\s*(.*?)\s*</tool_call>", c, re.S)
-            if _t:
-                c = _t.group(1).strip()
-        elif "```" in c:
-            _f = re.search(r"```(?:json|tool)?\s*(.*?)\s*```", c, re.S)
-            if _f:
-                c = _f.group(1).strip()
-    if c.startswith(("{", "[")):
-        try:
-            data = json.loads(c)
-        except Exception:
-            data = None
-        if data is not None:
-            items = data if isinstance(data, list) else [data]
-            if isinstance(items, list):
-                calls = []
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    if "name" in it and "arguments" in it:
-                        calls.append((it["name"], it.get("arguments") or {}))
-                    elif len(it) == 1:
-                        name = next(iter(it)); v = it[name]
-                        if isinstance(v, dict):
-                            calls.append((name, v))
-                if calls:
-                    return calls
-    # 占位符引号函数式(单参数;多参数占位符形式 288 格未观测到,不扩展)。
-    # 括号形态两开花(2026-09-04 GAIA stage-0):e2b 也发 finish{arg:<|"|>..<|"|>}
-    # 花括号形态,原正则只认圆括号 → 未解析烧到强收尾。括号字符类放开,对称不强制。
+    c = (content or "").strip()
+    if not c:
+        return None
+    # 1. 多块 <tool_call>...</tool_call>(同时兼容内部 JSON 与 XML <function=...>)
+    if "<tool_call>" in c:
+        tc_blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", c, re.S)
+        if tc_blocks:
+            multi = []
+            for blk in tc_blocks:
+                xml_c = _parse_xml_function_calls(blk)
+                if xml_c:
+                    multi.extend(xml_c)
+                else:
+                    multi.extend(_extract_json_calls_from_block(blk))
+            if multi:
+                return multi
+    # 2. 裸 XML <function=name><parameter=k>v</parameter></function>
+    xml_direct = _parse_xml_function_calls(c)
+    if xml_direct:
+        return xml_direct
+    # 3. 围栏壳 ```json / ```tool
+    if not c.startswith(("{", "[")) and "```" in c:
+        _f = re.search(r"```(?:json|tool)?\s*(.*?)\s*```", c, re.S)
+        if _f:
+            c = _f.group(1).strip()
+    # 4. JSON 对象或数组(含轻微坏 JSON 修复)
+    jcalls = _extract_json_calls_from_block(c)
+    if jcalls:
+        return jcalls
+    # 5. 占位符引号函数式(单参数;括号形态兼容圆括号与花括号)
     calls = []
     for m in re.finditer(
             r"\b([a-zA-Z_][a-zA-Z0-9_.]*)[\({]\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:"
@@ -4341,8 +4672,9 @@ def try_parse_tool_calls(content):
         return calls
     return _parse_func_call_expr(c)
 
-_ARTIFACT_EXTS = (".md", ".txt", ".png", ".jpg", ".jpeg", ".csv", ".py", ".json", ".docx",
-                  ".xlsx", ".pdf", ".html", ".yaml", ".yml", ".svg", ".tex", ".tsv", ".log")
+_ARTIFACT_EXTS = (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".csv", ".py", ".json", ".docx",
+                  ".xlsx", ".pdf", ".html", ".yaml", ".yml", ".svg", ".tex", ".tsv", ".log",
+                  ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".mp4", ".webm", ".mov")
 _FILE_TOKEN = re.compile(r"[A-Za-z0-9_\-一-鿿][A-Za-z0-9_\-一-鿿]*\.[A-Za-z0-9]{2,5}")
 
 def _model_params_b(model):
@@ -4932,7 +5264,8 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
     research_warns = 0
     # (_RESEARCH 旧二元列表已并入 _RESEARCH_ALL,含 web_search_multi)
     todo_streak = 0         # 累计 todo 调用(仅产出型工具清零)
-    _PRODUCTIVE = ("create_file", "edit_file", "append_file", "finish", "run_bash")
+    _PRODUCTIVE = ("create_file", "edit_file", "append_file", "finish", "run_bash",
+                   "generate_image", "generate_video", "text_to_speech", "call_ai_service")
     productive_used = False  # 是否调用过产出型工具
     _RESEARCH_ALL = ("web_search", "web_fetch", "web_search_multi")  # 签名级调研守护覆盖面
     _research_seen = set()  # streak 周期内的查询指纹(新查询=推进=清零)
@@ -5184,7 +5517,9 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
         pt = r.get("prompt_eval_count") or (r.get("usage") or {}).get("prompt_tokens", 0)
         if pt:
             pct = pt * 100 // CTX_BUDGET
-            print(f"[ctx: {pt}/{CTX_BUDGET} = {pct}%]", flush=True)
+            _cached = r.get("cached_prompt_tokens") or 0
+            _cache_note = f", cache {_cached*100//pt}%" if (_cached and pt > 0) else ""
+            print(f"[ctx: {pt}/{CTX_BUDGET} = {pct}%{_cache_note}]", flush=True)
             if pt < CTX_BUDGET * 0.60:
                 _compact_lvl = 0   # v2.1.4:上下文回落→级别重新武装(长对话二次增长仍可再压)
             # 分层压缩(context-rot:本地模型早退化,分级提前压缩)
@@ -5241,6 +5576,13 @@ def agent_loop(model, messages, workdir, session, budget_sec=None):
                             f"[参数解析失败,该调用未执行。{_note}。"
                             "请重发这次工具调用:arguments 必须是一个合法的 JSON 对象。]"})
                         continue
+                elif isinstance(args, dict) and list(args.keys()) == ["_raw"]:
+                    # v3.4.1:OpenAI 兼容路径未修好的原始坏 JSON 不再拿去硬跑工具报缺参
+                    _raw_s = str(args.get("_raw", ""))[:120]
+                    messages.append({"role":"tool","content":
+                        f"[参数解析失败,该调用未执行(arguments 不是合法 JSON: {_raw_s})。"
+                        "请重发这次工具调用:arguments 必须是一个合法的 JSON 对象。]"})
+                    continue
                 # 禁用工具必须拒绝执行(模型可能幻觉调用已被禁用的工具)
                 # MCP 扁平工具("服务器.工具名")不在 _active_tools 里,需放行(run_tool 会路由)
                 # 别名优先:write_file/list_directory 等业界通名映射为内置工具,直接放行

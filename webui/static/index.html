@@ -229,6 +229,7 @@ textarea.sys{width:100%;min-height:120px;font:12px/1.55 var(--mono);resize:verti
     </div>
     <div id="sesslist" class="sesslist"></div>
     <div class="sidefoot">
+      <button class="linkbtn" id="studiolink" data-i18n="studio">AI 工坊</button>
       <button class="linkbtn" id="settingsbtn" data-i18n="settings">设置</button>
       <button class="linkbtn" id="aboutbtn" data-i18n="about">关于</button>
       <button class="linkbtn" id="langbtn">EN/中</button>
@@ -245,6 +246,7 @@ textarea.sys{width:100%;min-height:120px;font:12px/1.55 var(--mono);resize:verti
       <div class="pills">
         <button class="pill" id="modelpill"><span id="modelname">…</span><span>▾</span></button>
         <button class="pill" id="thinkpill">思考 · <span id="thinkval">默认</span></button>
+        <button class="pill" id="studiopill">✦ <span data-i18n="studio">AI 工坊</span></button>
         <button class="pill" id="offlinepill"><span id="offlinetext">● 联网</span></button>
         <button class="pill planchip hidden" id="planchip">计划 0/0 ▸</button>
       </div>
@@ -368,6 +370,109 @@ textarea.sys{width:100%;min-height:120px;font:12px/1.55 var(--mono);resize:verti
   </div>
 </dialog>
 
+<dialog id="studiodlg" style="width:min(820px,94vw);max-width:94vw">
+  <div class="dlghead">
+    <span class="t">✦ <span data-i18n="studio_title">本地 AI 工坊 · 多模态直调与服务管理</span></span>
+    <button class="dlgclose" data-close="studiodlg">×</button>
+  </div>
+  <div class="dlgbody" style="display:flex;flex-direction:column;gap:12px">
+    <div style="display:flex;gap:8px;align-items:center">
+      <button class="pill active" id="st-tab-run" data-i18n="studio_run">直接调用</button>
+      <button class="pill" id="st-tab-cfg" data-i18n="studio_cfg">服务管理</button>
+      <span class="note" style="margin-left:auto" data-i18n="studio_tip">配置后既可在此自由切换调用，也可在对话里由文本大脑自动调度</span>
+    </div>
+
+    <div id="st-pane-run" style="display:flex;flex-direction:column;gap:10px">
+      <div class="card" style="display:flex;flex-direction:column;gap:8px">
+        <div class="frow">
+          <label data-i18n="st_kind">类型</label>
+          <select id="sr-kind">
+            <option value="image">生图 / Image</option>
+            <option value="video">生视频 / Video</option>
+            <option value="tts">TTS 音频 / Audio</option>
+            <option value="stt">STT 语音转写 / STT</option>
+            <option value="translate">翻译 / Translate</option>
+            <option value="custom">自定义 AI / Custom</option>
+          </select>
+          <label data-i18n="st_service">服务</label>
+          <select id="sr-svc" style="flex:1"></select>
+        </div>
+        <textarea id="sr-prompt" rows="3" style="width:100%;border:1px solid var(--border);border-radius:10px;padding:8px;background:var(--bg);color:var(--text)" placeholder="输入提示词 / 朗读文本 / 待翻译内容…"></textarea>
+        <div class="frow" id="sr-opt-img">
+          <label>W×H</label>
+          <input id="sr-w" type="number" value="1024" style="width:76px">
+          <input id="sr-h" type="number" value="1024" style="width:76px">
+          <label>Steps</label>
+          <input id="sr-steps" type="number" value="20" style="width:64px">
+          <input id="sr-neg" type="text" placeholder="Negative prompt (可选)" style="flex:1">
+        </div>
+        <div class="frow hidden" id="sr-opt-tts">
+          <label>Voice</label><input id="sr-voice" type="text" placeholder="留空用默认" style="width:140px">
+          <label>Speed</label><input id="sr-speed" type="number" step="0.1" value="1.0" style="width:72px">
+          <label>Format</label><select id="sr-fmt"><option>mp3</option><option>wav</option></select>
+        </div>
+        <div class="frow hidden" id="sr-opt-stt">
+          <label>音频路径</label><input id="sr-audio" type="text" placeholder="工作区内相对路径，如 sample.wav" style="flex:1">
+          <label>语言</label><input id="sr-sttlang" type="text" placeholder="zh / en" style="width:80px">
+        </div>
+        <div class="frow hidden" id="sr-opt-tr">
+          <label>源语言</label><input id="sr-src" type="text" value="auto" style="width:90px">
+          <label>目标语言</label><input id="sr-tgt" type="text" value="en" style="width:110px">
+        </div>
+        <div class="frow">
+          <label>输出路径</label>
+          <input id="sr-out" type="text" placeholder="留空自动存到 outputs/" style="flex:1">
+          <button class="btn primary" id="sr-go" data-i18n="st_exec">▶ 执行</button>
+          <button class="btn" id="sr-sendchat" disabled data-i18n="st_sendchat">发给对话大脑</button>
+        </div>
+      </div>
+      <div class="card" id="sr-result" style="min-height:90px;white-space:pre-wrap;font-size:13px;color:var(--muted)">
+        <span data-i18n="st_ready">就绪：选择已配置服务或切换到「服务管理」添加一键预设。</span>
+      </div>
+    </div>
+
+    <div id="st-pane-cfg" class="hidden" style="display:flex;flex-direction:column;gap:10px">
+      <div class="frow">
+        <select id="sc-preset" style="flex:1"></select>
+        <button class="btn" id="sc-addpreset" data-i18n="st_apply_preset">＋ 载入预设</button>
+      </div>
+      <div style="display:grid;grid-template-columns:240px 1fr;gap:10px">
+        <div class="card" id="sc-list" style="max-height:300px;overflow-y:auto;padding:8px"></div>
+        <div class="card" style="display:flex;flex-direction:column;gap:7px">
+          <div class="frow"><label>ID</label><input id="sc-id" type="text" style="flex:1" placeholder="如 comfy-image">
+            <label>名称</label><input id="sc-name" type="text" style="flex:1" placeholder="显示名"></div>
+          <div class="frow"><label>类型</label>
+            <select id="sc-kind">
+              <option value="image">image</option><option value="video">video</option>
+              <option value="tts">tts</option><option value="stt">stt</option>
+              <option value="translate">translate</option><option value="custom">custom</option>
+            </select>
+            <label>协议</label><select id="sc-proto" style="flex:1"></select></div>
+          <div class="frow"><label>端点</label><input id="sc-url" type="text" style="flex:1" placeholder="http://127.0.0.1:8188"></div>
+          <div class="frow"><label>模型</label><input id="sc-model" type="text" style="flex:1" placeholder="可选">
+            <label>音色</label><input id="sc-voice" type="text" style="width:110px" placeholder="TTS 可选"></div>
+          <div class="frow"><label>Key</label><input id="sc-key" type="password" style="flex:1" placeholder="本地可空 · 留空不改">
+            <label>超时s</label><input id="sc-timeout" type="number" value="300" style="width:76px"></div>
+          <div class="frow"><label>工作流</label><input id="sc-wf" type="text" style="flex:1" placeholder="ComfyUI API JSON 路径(可选)"></div>
+          <div class="frow">
+            <label class="check"><input type="checkbox" id="sc-en" checked><span>启用</span></label>
+            <label class="check"><input type="checkbox" id="sc-def"><span>设为该类默认</span></label>
+            <span class="grow"></span>
+            <button class="btn" id="sc-probe">测试连接</button>
+            <button class="btn danger" id="sc-del">删除</button>
+            <button class="btn primary" id="sc-save">保存</button>
+          </div>
+          <div id="sc-msg" style="font-size:12px;color:var(--muted)"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="dlgfoot">
+    <span class="note">config.json · ai_services</span>
+    <button class="btn primary" data-close="studiodlg" data-i18n="close">关闭</button>
+  </div>
+</dialog>
+
 <script>
 const I18N = {
   zh: {brand:"鸣鸟", newchat:"新对话", search:"搜索对话", settings:"设置", about:"关于",
@@ -394,7 +499,13 @@ const I18N = {
        endpoint:"端点", cloud_note:"启用后仅联网可用；api_key 只存本机 config.json。",
        cloud_mode:"联网 · 云端模型",
        cloud_offline_note:"云端模型需联网：先切回本地模型再开断网",
-       cloud_incomplete:"请先在设置里填写云端端点与模型名"},
+       cloud_incomplete:"请先在设置里填写云端端点与模型名",
+       studio:"AI 工坊", studio_title:"本地 AI 工坊 · 多模态直调与服务管理",
+       studio_run:"直接调用", studio_cfg:"服务管理",
+       studio_tip:"配置后既可在此自由切换调用，也可在对话里由文本大脑自动调度",
+       st_kind:"类型", st_service:"服务", st_exec:"▶ 执行", st_sendchat:"发给对话大脑",
+       st_ready:"就绪：选择已配置服务或切换到「服务管理」添加一键预设。",
+       st_apply_preset:"＋ 载入预设"},
   en: {brand:"Mingbird", newchat:"New chat", search:"Search chats", settings:"Settings",
        about:"About", tagline:"Local-first · small-model-first", model:"Model",
        thinking:"Thinking", think_def:"default", think_off:"off",
@@ -422,7 +533,13 @@ const I18N = {
        endpoint:"Endpoint", cloud_note:"Cloud needs network; api_key stays in the local config.",
        cloud_mode:"Online · cloud model",
        cloud_offline_note:"Cloud models need network; switch to a local model first",
-       cloud_incomplete:"Fill in the cloud endpoint and model in Settings first"}
+       cloud_incomplete:"Fill in the cloud endpoint and model in Settings first",
+       studio:"AI Studio", studio_title:"Local AI Studio · Multimodal Direct Run & Services",
+       studio_run:"Direct Run", studio_cfg:"Services",
+       studio_tip:"Invoke directly here or let the text AI brain orchestrate workflows in Chat",
+       st_kind:"Type", st_service:"Service", st_exec:"▶ Run", st_sendchat:"Send to Chat Brain",
+       st_ready:"Ready: pick a configured service or add a preset under Services.",
+       st_apply_preset:"＋ Load Preset"}
 };
 let LANG = localStorage.getItem("mb_lang") || (navigator.language.startsWith("zh") ? "zh" : "en");
 const $ = id => document.getElementById(id);
@@ -935,6 +1052,176 @@ function refreshStatus(){
     updateModelName();
   }).catch(()=>{});
 }
+
+/* ---------------- AI Studio ---------------- */
+let aiServices = [], aiPresets = [], aiProtos = {}, lastStudioRes = null;
+function openStudio(){
+  loadAiServices().then(() => { $("studiodlg").showModal(); });
+}
+$("studiopill").onclick = openStudio;
+$("studiolink").onclick = openStudio;
+$("st-tab-run").onclick = () => {
+  $("st-tab-run").classList.add("active"); $("st-tab-cfg").classList.remove("active");
+  $("st-pane-run").classList.remove("hidden"); $("st-pane-cfg").classList.add("hidden");
+};
+$("st-tab-cfg").onclick = () => {
+  $("st-tab-cfg").classList.add("active"); $("st-tab-run").classList.remove("active");
+  $("st-pane-cfg").classList.remove("hidden"); $("st-pane-run").classList.add("hidden");
+};
+function loadAiServices(){
+  return fetch("/api/ai_services").then(r=>r.json()).then(d => {
+    aiServices = d.services || []; aiPresets = d.presets || []; aiProtos = d.protocols || {};
+    const ps = $("sc-preset"); ps.innerHTML = "";
+    aiPresets.forEach((p, i) => {
+      const o = document.createElement("option"); o.value = i; o.textContent = p.preset || p.name; ps.appendChild(o);
+    });
+    renderStudioServices();
+    syncStudioRunFields();
+    syncCfgProtos();
+  });
+}
+function syncCfgProtos(sel){
+  const k = $("sc-kind").value;
+  const list = aiProtos[k] || [];
+  const el = $("sc-proto"); el.innerHTML = "";
+  list.forEach(p => { const o = document.createElement("option"); o.value = p; o.textContent = p; el.appendChild(o); });
+  if (sel && list.includes(sel)) el.value = sel;
+}
+$("sc-kind").onchange = () => syncCfgProtos();
+function renderStudioServices(){
+  const box = $("sc-list"); box.innerHTML = "";
+  if (!aiServices.length){
+    box.innerHTML = '<div style="font-size:12px;color:var(--faint);padding:8px">暂无服务，点击上方「载入预设」快速添加</div>';
+  }
+  aiServices.forEach(s => {
+    const div = document.createElement("div");
+    div.className = "sessitem";
+    div.innerHTML = '<div class="sessrow"><span class="sessdot ' + (s.enabled ? "done" : "") + '"></span>'
+      + '<span class="sesstitle">' + esc(s.name) + (s.is_default ? " ★" : "") + '</span></div>'
+      + '<div class="sesssub">' + esc(s.kind + " · " + s.protocol) + '</div>';
+    div.onclick = () => fillCfgForm(s);
+    box.appendChild(div);
+  });
+}
+function fillCfgForm(s){
+  $("sc-id").value = s.id || ""; $("sc-name").value = s.name || "";
+  $("sc-kind").value = s.kind || "image"; syncCfgProtos(s.protocol);
+  $("sc-url").value = s.base_url || ""; $("sc-model").value = s.model || "";
+  $("sc-voice").value = s.voice || ""; $("sc-key").value = "";
+  $("sc-timeout").value = s.timeout || 300; $("sc-wf").value = s.workflow_path || "";
+  $("sc-en").checked = s.enabled !== false; $("sc-def").checked = !!s.is_default;
+  $("sc-msg").textContent = "";
+}
+$("sc-addpreset").onclick = () => {
+  const p = aiPresets[parseInt($("sc-preset").value) || 0];
+  if (!p) return;
+  fillCfgForm(Object.assign({id: "", enabled: true, is_default: true}, p));
+  $("sc-msg").textContent = "已载入预设，确认端口/模型后点击「保存」";
+};
+$("sc-save").onclick = () => {
+  const svc = {
+    id: $("sc-id").value.trim(), name: $("sc-name").value.trim(),
+    kind: $("sc-kind").value, protocol: $("sc-proto").value,
+    base_url: $("sc-url").value.trim(), model: $("sc-model").value.trim(),
+    voice: $("sc-voice").value.trim(), api_key: $("sc-key").value.trim(),
+    timeout: parseInt($("sc-timeout").value) || 300,
+    workflow_path: $("sc-wf").value.trim(),
+    enabled: $("sc-en").checked, is_default: $("sc-def").checked
+  };
+  fetch("/api/ai_services", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({action:"upsert", service: svc})}).then(r=>r.json()).then(d => {
+      if (!d.ok){ $("sc-msg").textContent = "保存失败: " + (d.error || ""); return; }
+      $("sc-msg").textContent = "✓ 已保存"; loadAiServices();
+    });
+};
+$("sc-del").onclick = () => {
+  const id = $("sc-id").value.trim(); if (!id) return;
+  fetch("/api/ai_services", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({action:"delete", id})}).then(r=>r.json()).then(() => {
+      $("sc-msg").textContent = "已删除"; loadAiServices();
+    });
+};
+$("sc-probe").onclick = () => {
+  const svc = {
+    id: $("sc-id").value.trim(), name: $("sc-name").value.trim() || "probe",
+    kind: $("sc-kind").value, protocol: $("sc-proto").value,
+    base_url: $("sc-url").value.trim(), model: $("sc-model").value.trim(),
+    api_key: $("sc-key").value.trim()
+  };
+  $("sc-msg").textContent = "探测中…";
+  fetch("/api/ai_services/probe", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({service: svc})}).then(r=>r.json()).then(d => {
+      $("sc-msg").textContent = (d.ok ? "✓ 在线: " : "✗ 失败: ") + (d.detail || "");
+    });
+};
+function syncStudioRunFields(){
+  const k = $("sr-kind").value;
+  $("sr-opt-img").classList.toggle("hidden", k !== "image" && k !== "video");
+  $("sr-opt-tts").classList.toggle("hidden", k !== "tts");
+  $("sr-opt-stt").classList.toggle("hidden", k !== "stt");
+  $("sr-opt-tr").classList.toggle("hidden", k !== "translate");
+  const sel = $("sr-svc"); sel.innerHTML = "";
+  const list = aiServices.filter(s => s.enabled && s.kind === k);
+  if (k === "stt" && !list.some(s => s.protocol === "builtin_sherpa")){
+    list.push({id:"builtin_sherpa", name:"Built-in Sherpa STT (内置离线)"});
+  }
+  if (!list.length){
+    const o = document.createElement("option"); o.value = ""; o.textContent = "(未配置，请先在服务管理中添加)"; sel.appendChild(o);
+  } else {
+    list.forEach(s => {
+      const o = document.createElement("option"); o.value = s.id;
+      o.textContent = s.name + (s.is_default ? " ★" : ""); sel.appendChild(o);
+    });
+  }
+}
+$("sr-kind").onchange = syncStudioRunFields;
+$("sr-go").onclick = () => {
+  const k = $("sr-kind").value;
+  const params = {
+    kind: k, service: $("sr-svc").value || undefined,
+    prompt: $("sr-prompt").value.trim(), text: $("sr-prompt").value.trim(),
+    output_path: $("sr-out").value.trim() || undefined
+  };
+  if (k === "image" || k === "video"){
+    params.width = parseInt($("sr-w").value) || 1024;
+    params.height = parseInt($("sr-h").value) || 1024;
+    params.steps = parseInt($("sr-steps").value) || 20;
+    if ($("sr-neg").value.trim()) params.negative_prompt = $("sr-neg").value.trim();
+  } else if (k === "tts"){
+    if ($("sr-voice").value.trim()) params.voice = $("sr-voice").value.trim();
+    params.speed = parseFloat($("sr-speed").value) || 1.0;
+    params.format = $("sr-fmt").value;
+  } else if (k === "stt"){
+    params.audio_path = $("sr-audio").value.trim();
+    if ($("sr-sttlang").value.trim()) params.language = $("sr-sttlang").value.trim();
+  } else if (k === "translate"){
+    params.source_lang = $("sr-src").value.trim() || "auto";
+    params.target_lang = $("sr-tgt").value.trim() || "en";
+  }
+  $("sr-go").disabled = true; $("sr-result").textContent = "执行中…";
+  fetch("/api/ai_services/run", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify(params)}).then(r=>r.json()).then(d => {
+      $("sr-go").disabled = false;
+      if (!d.ok){ $("sr-result").textContent = "✗ 失败: " + (d.error || ""); return; }
+      lastStudioRes = d; $("sr-sendchat").disabled = false;
+      let html = '<div><b>✓ ' + esc(d.service_name) + '</b> (' + esc((d.meta||{}).elapsed_sec || 0) + 's)</div>';
+      if (d.output_path) html += '<div style="font-family:var(--mono);font-size:12px">文件: ' + esc(d.output_path) + '</div>';
+      if (d.preview_url && d.kind === "image") html += '<img src="' + esc(d.preview_url) + '" style="max-width:100%;max-height:280px;border-radius:10px;margin-top:8px">';
+      if (d.preview_url && d.kind === "tts") html += '<audio controls src="' + esc(d.preview_url) + '" style="width:100%;margin-top:8px"></audio>';
+      if (d.preview_url && d.kind === "video") html += '<video controls src="' + esc(d.preview_url) + '" style="max-width:100%;max-height:280px;margin-top:8px;border-radius:10px"></video>';
+      if (d.text) html += '<pre style="margin-top:8px;white-space:pre-wrap">' + esc(d.text) + '</pre>';
+      $("sr-result").innerHTML = html;
+    }).catch(e => { $("sr-go").disabled = false; $("sr-result").textContent = "✗ 异常: " + e; });
+};
+$("sr-sendchat").onclick = () => {
+  if (!lastStudioRes) return;
+  const snip = lastStudioRes.output_path
+    ? ("请基于工作区产物 " + lastStudioRes.output_path + " 继续处理：")
+    : ("请基于以下结果继续处理：\n" + (lastStudioRes.text || ""));
+  $("input").value = snip;
+  $("studiodlg").close();
+  $("input").focus();
+};
 
 /* ---------------- boot ---------------- */
 $("langbtn").onclick = () => {

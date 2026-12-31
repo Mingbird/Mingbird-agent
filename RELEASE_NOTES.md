@@ -1,34 +1,32 @@
 ## 🇨🇳 中文
 
-# 鸣鸟 v3.3.3
+# 鸣鸟 v3.4.1
 
-意图判定修复版:鸣鸟分不清"聊天"和"干活"的老毛病,这次从结构上解决。以前靠关键词一次猜对,猜错就把工具卸掉,模型只能回答"没有这个工具";现在判定只认正面证据,**两边都没证据的短句交给模型看着全套工具自己决定**,猜错也能自救。点名"调用工具"或"做一个…"一律按任务处理。**838 项测试全绿**(794 + 44 新增,双跑验证)。
+本地模型 Harness 深度进化 + 本地多模态 AI 工坊版:鸣鸟不再只跑纯文本模型,也进一步补强了 2–9B 本地小模型在真实工程任务中的执行稳健性。现在你可以在桌面端和 WebUI 里接入各类本地部署 AI(生图、生视频、TTS 语音合成、STT 语音转写、翻译及自定义本地工作流),既能像工作台一样**自由切换直接调用**,也能交给**文本 AI 当“大脑”自动串联多个本地 AI 完成复杂工作流**;出厂静态 prefill 依然保持零增长。**866 项测试全绿**(838 + 28 新增,双跑及镜像环境验证)。
 
 ### ✨ 上线
 
-- 一类"短句不再被猜成聊天"的能力:既不像问句、也没带任务词的短句,过去一律当聊天处理并卸掉工具;现在给模型完整工具面,由它判断要不要动手——是闲聊就一轮答完,是任务就直接开工。
-- 一类"意图判定可自救"的能力:判定从"闸门"变成"先验"。有问句或寒暄证据才走聊天模式,有任务证据才走任务模式,其余交给模型;判定错了不再导致"没有工具可用"。
+- **一类“本地多模态 AI 自由切换”能力**:桌面端与 WebUI 新增 **AI 工坊**,内置生图、生视频、TTS 语音合成、STT 语音识别(含内置离线语音模型)、翻译与自定义本地服务预设;支持一键添加、连通性检测、直接运行与图片/音频/视频/文本实时预览,结果可一键送回对话继续加工。断网模式下自动放行本机回环服务、拦住远程地址。
+- **一类“文本 AI 当大脑调度多类 AI”能力**:模型按需获得本地多模态工具与配套工作流技能,可在一轮任务里自主串联翻译、生图、生视频、配音等本地服务并把产物落盘到工作目录;未配置任何多模态服务时零开销、不增加提示词负担。
+- **一类“小模型编辑与工具调用更抗造”能力**:代码修改支持多级容错匹配与缩进自适应(同时保持原文件换行符),失败时直接给出最近行号定位;工具调用支持多块输出、XML 格式标签、参数别名归一与轻度 JSON 修复;工具顺序固定以提升本地引擎的 KV 缓存复用,文件搜索支持大小写/正则自动兜底与缓存目录检索。
 
 ### 🔧 修复
 
-- 修复一类"要它做东西,它却说没有工具"的问题:用户点名调用工具、或"做一个…"这类产出请求,曾被判成聊天并把写入工具全部卸掉(本地和云端引擎都会触发)。
-- 修复一类"工具给少了"的路由问题:带"网页/应用/游戏"这类目标词的任务,曾只拿到联网工具而拿不到建文件工具,比没识别出关键词时还少。
+- 修复一类“小模型因轻微缩进或换行差异导致改文件失败、或在 Windows 文件上破坏换行符”的问题。
+- 修复一类“工具调用参数略带格式瑕疵或换了常见同义字段名就被直接判错”的问题。
+- 修复一类“WebUI 状态探测在系统代理开启时未能绕过代理直连本地推理服务”的问题。
 
 ### 🧱 工程
 
-- 测试套件 838 项全绿,双跑验证;新增 44 项回归钉。
-- 用对照实验定案而非拍脑袋:两个模型(本地 4B、云端 35B)× 两组无关键词句子(闲聊、任务)真实实跑——闲聊全部一轮答完、零多余动作、平均十余秒;无关键词任务绝大多数直接交付文件。把闲聊简单改成任务模式的对照臂测出明显加戏,因此未采用,数据留档在变更日志。
-
-### 🙏 致谢
-
-- 感谢 @LeftOwlRight 报告 issue #8 并提供现场信息,本版修复由此而来。
+- 测试套件 **866 项全绿**,双跑及镜像环境(系统代理开启 + 隔离配置目录)均验证通过;新增 28 项回归钉,出厂静态 prefill 不变式持续锁死。
+- 超越桩的实机冒烟验证:真实桌面 GUI + AI 工坊深/浅双主题渲染通过;本地 4B 模型在断网模式下真实充当大脑,自主串联“翻译 → 生图 → TTS 配音”三步工作流并交付真实媒体产物。
 
 **安装(Install)**
 
-- Windows:下载 `Mingbird-v3.3.3-CN-Setup.exe`(中文)或 `Mingbird-v3.3.3-EN-Setup.exe`(英文),双击安装。安装包未签名,Windows 可能弹出 SmartScreen——点"更多信息"→"仍要运行"。
-- Linux(实验性):下载 `mingbird-v3.3.3-linux-x64.tar.gz`,解压后 `sh install-unix.sh`,启动 `~/.local/share/Mingbird/LocalAgent`。
-- macOS(实验性):下载 `mingbird-v3.3.3-macos-arm64.tar.gz`(Intel 机型用 `mingbird-v3.3.3-macos-x64.tar.gz`),同上。
-- 需本机已装 Ollama 或任何 OpenAI 兼容本地服务(LM Studio、llama.app、llama-server、vLLM 均可)。
+- Windows:下载 `Mingbird-v3.4.1-CN-Setup.exe`(中文)或 `Mingbird-v3.4.1-EN-Setup.exe`(英文),双击安装。安装包未签名,Windows 可能弹出 SmartScreen——点"更多信息"→"仍要运行"。
+- Linux(实验性):下载 `mingbird-v3.4.1-linux-x64.tar.gz`,解压后 `sh install-unix.sh`,启动 `~/.local/share/Mingbird/LocalAgent`。
+- macOS(实验性):下载 `mingbird-v3.4.1-macos-arm64.tar.gz`(Intel 机型用 `mingbird-v3.4.1-macos-x64.tar.gz`),同上。
+- 需本机已装 Ollama 或任何 OpenAI 兼容本地服务(LM Studio、llama.app、llama-server、vLLM 均可);本地多模态能力可按需接入 ComfyUI、sd-server、A1111/Forge、Kokoro-FastAPI、Speaches、CosyVoice、LibreTranslate 等服务。
 
 完整变更:[CHANGELOG_zh.md](https://github.com/Mingbird/Mingbird-agent/blob/main/CHANGELOG_zh.md)
 
@@ -36,34 +34,32 @@
 
 ## 🇬🇧 English
 
-# Mingbird v3.3.3
+# Mingbird v3.4.1
 
-The intent-detection release: the long-standing "is this chat or is this a task" weakness gets a structural fix. It used to guess once with keywords, and a wrong guess stripped the tools and left the model saying "I don't have that tool"; detection now trusts only positive evidence, and **a short sentence with no evidence either way is left to the model with the full tool surface in view** — a wrong guess is recoverable. An explicit "use tools" or a "make me a …" request is always a task. **838 tests green** (794 + 44 new, double-run verified).
+The local-harness & multimodal studio release: Mingbird strengthens how 2–9B local models edit code and invoke tools reliably, and expands beyond pure text into a unified hub for locally deployed AI services. Connect local image generators, video generators, TTS/STT speech services, translators, or custom local workflows in both the Desktop GUI and Web UI — either **switch and invoke them directly** in the new AI Studio, or let a **text AI act as the brain to orchestrate multi-step multimodal workflows**, all while keeping the factory static prefill strictly unchanged. **866 tests green** (838 + 28 new, double-run and mirrored-environment verified).
 
 ### ✨ Added
 
-- The class of "short sentences are no longer guessed into chat": a short line that is neither a question nor carries a task word used to be treated as chat with the tools removed; the model now sees the full tool surface and decides — chat ends in one turn, a task starts right away.
-- The class of "intent detection that recovers": detection goes from gate to prior. Chat mode needs question/greeting evidence, task mode needs task evidence, everything else goes to the model; a wrong call no longer ends in "no tools available".
+- **The class of "switch and invoke local multimodal AI directly"**: Desktop GUI and Web UI gain **AI Studio**, with one-click presets for local image, video, TTS, STT (including the bundled offline speech model), translation, and custom HTTP/ComfyUI services — supporting live connectivity probes, direct runs with inline image/audio/video/text previews, and one-click handoff back to chat. In offline mode, loopback local services remain allowed while remote endpoints are blocked.
+- **The class of "text AI as brain orchestrating other local AIs"**: the text model loads local multimodal tools and the matching workflow skill on demand, chaining translation, image/video generation, and voice narration directly into the working directory; when no multimodal services are configured, zero extra tokens are injected.
+- **The class of "more resilient small-model editing and tool calling"**: file edits gain multi-stage tolerant matching with automatic relative re-indentation and authentic EOL preservation, plus nearby-line diagnostics on mismatch; tool parsing handles multi-block calls, XML function tags, parameter alias normalization, and light JSON repair; tool schemas use deterministic ordering for better local KV-cache prefix reuse, and file search gains case/regex fallbacks plus scratch-directory search.
 
 ### 🔧 Fixed
 
-- Fixed the class of "asked to make something, answered that it has no tools": an explicit tool request or a "make me a …" request was classified as chat and lost every writing tool (local and cloud engines alike).
-- Fixed the class of "too few tools routed": tasks aimed at a web page / app / game used to get only the web tools and no file-creation tool — fewer than when no keyword matched at all.
+- Fixed the class of "small-model file edits failing on minor indentation/EOL drift or silently rewriting Windows CRLF files to LF".
+- Fixed the class of "tool calls rejected outright on minor JSON formatting flaws or common parameter-name synonyms".
+- Fixed the class of "Web UI local engine status probes getting intercepted when a system proxy is active".
 
 ### 🧱 Engineering
 
-- Suite 838 green, double-run verified; 44 new regression pins.
-- Settled by a controlled experiment rather than by guesswork: two models (local 4B, cloud 35B) × two keyword-free sentence groups (chit-chat, tasks), real agent runs — chit-chat all ended in one turn with zero extra actions at a ten-odd-second average; most keyword-free tasks delivered a file outright. The control arm that simply turned chit-chat into task mode showed clear over-acting and was therefore rejected; the data is on record in the changelog.
-
-### 🙏 Thanks
-
-- Thanks to @LeftOwlRight for reporting issue #8 with the details that led to this fix.
+- Suite **866 green**, verified across double-run and mirrored environments (system proxy on + isolated home); 28 new regression pins, with the factory static prefill invariant still frozen.
+- Live verification beyond stubs: real Desktop GUI + AI Studio dark/light dual-theme smoke passed; a real local 4B model in offline mode autonomously orchestrated a 3-step translate → image generation → TTS workflow and delivered verified media artifacts on disk.
 
 **Install**
 
-- Windows: download `Mingbird-v3.3.3-CN-Setup.exe` (Chinese) or `Mingbird-v3.3.3-EN-Setup.exe` (English) and run it. The installer is unsigned — Windows SmartScreen may warn; choose "More info" → "Run anyway".
-- Linux (experimental): download `mingbird-v3.3.3-linux-x64.tar.gz`, extract, `sh install-unix.sh`, launch `~/.local/share/Mingbird/LocalAgent`.
-- macOS (experimental): download `mingbird-v3.3.3-macos-arm64.tar.gz` (Intel: `mingbird-v3.3.3-macos-x64.tar.gz`), same steps.
-- Requires Ollama or any OpenAI-compatible local server (LM Studio, llama.app, llama-server, vLLM all work) installed on that machine.
+- Windows: download `Mingbird-v3.4.1-CN-Setup.exe` (Chinese) or `Mingbird-v3.4.1-EN-Setup.exe` (English) and run it. The installer is unsigned — Windows SmartScreen may warn; choose "More info" → "Run anyway".
+- Linux (experimental): download `mingbird-v3.4.1-linux-x64.tar.gz`, extract, `sh install-unix.sh`, launch `~/.local/share/Mingbird/LocalAgent`.
+- macOS (experimental): download `mingbird-v3.4.1-macos-arm64.tar.gz` (Intel: `mingbird-v3.4.1-macos-x64.tar.gz`), same steps.
+- Requires Ollama or any OpenAI-compatible local server (LM Studio, llama.app, llama-server, vLLM all work) installed on that machine; optional local multimodal backends include ComfyUI, sd-server, A1111/Forge, Kokoro-FastAPI, Speaches, CosyVoice, LibreTranslate, and custom local endpoints.
 
 Full changelog: [CHANGELOG.md](https://github.com/Mingbird/Mingbird-agent/blob/main/CHANGELOG.md)

@@ -16,6 +16,7 @@ import ttkbootstrap as tb
 import subprocess, threading, os, queue, sys, re, glob, json, time, shutil
 import voice_input
 import appconfig   # 统一配置层:Ollama 地址/模型映射等由用户配置,不硬编码
+import local_ai    # v3.4.1:多模态本地 AI 服务(生图/生视频/TTS/STT/翻译/自定义)
 import platform_profile   # v3.0.0:平台差异单一事实源(文件管理器/编辑器命令等共用)
 import ui_v4 as v4        # v4.0:侧边栏/圆角按钮/主题化 UI 原语
 _dedupe_model_entries = appconfig.dedupe_model_entries   # digest 去重(GUI/WebUI 共用,勿放类体内)
@@ -217,6 +218,19 @@ _T = {
     # v2 导航轨/页面标题
     "对话": "Chat", "历史": "History", "日志": "Logs",
     "技能": "Skills", "设置": "Settings", "关于": "About",
+    "AI 工坊": "AI Studio",
+    "本地 AI 工坊 · 多模态直调与服务管理": "Local AI Studio · Multimodal & Services",
+    "直接调用": "Direct Run", "服务管理": "Services",
+    "载入预设": "Load Preset", "测试连接": "Test", "设为默认": "Set Default",
+    "保存服务": "Save", "删除服务": "Delete", "执行": "Run",
+    "打开输出": "Open Output", "发给对话大脑": "Send to Chat",
+    "服务类型": "Type", "服务名称": "Name", "协议": "Protocol",
+    "工作流 JSON": "Workflow JSON", "浏览": "Browse", "启用": "Enabled",
+    "负向提示": "Negative", "音色": "Voice", "语速": "Speed", "格式": "Format",
+    "音频文件": "Audio file", "源语言": "Source", "目标语言": "Target",
+    "输出路径": "Output path", "状态": "Status",
+    "配置一次：既可在此自由切换直调，也可在对话里让文本大脑自动调度协同工作流":
+        "Configure once: invoke directly here or let the text AI brain orchestrate workflows in Chat",
     "附件": "Attachments", "历史会话": "Session history",
     "运行日志": "Run log", "用户": "User", "任务结束": "Task finished",
     # 确认框 / 日志杂项
@@ -921,7 +935,8 @@ class AgentGUI:
 
         foot = self._frame(s, "side")
         foot.pack(fill="x", padx=int(14 * S), pady=(int(2 * S), int(8 * S)))
-        for label, cmd in ((_t("技能"), self.show_skills),
+        for label, cmd in ((_t("AI 工坊"), self.open_ai_studio),
+                           (_t("技能"), self.show_skills),
                            (_t("日志"), self._open_logs),
                            (_t("设置"), self.open_settings),
                            (_t("关于"), self.show_about)):
@@ -1030,6 +1045,9 @@ class AgentGUI:
         self.think_btn = v4.Pill(right, "", self._think_menu, T, kind="surface",
                                  h=30, padx=12, radius=8)
         self.think_btn.pack(side="left", padx=(0, int(6 * S)), pady=int(12 * S))
+        self.studio_btn = v4.Pill(right, "✦ " + _t("AI 工坊"), self.open_ai_studio, T,
+                                  kind="surface", h=30, padx=11, radius=8)
+        self.studio_btn.pack(side="left", padx=(0, int(6 * S)), pady=int(12 * S))
         self.offline_btn = v4.Pill(right, "", self._toggle_offline, T,
                                    kind="surface", h=30, padx=12, radius=8)
         self.offline_btn.pack(side="left", padx=(0, int(6 * S)), pady=int(12 * S))
@@ -2514,6 +2532,441 @@ class AgentGUI:
                 self._set_text(self.console)
             except Exception:
                 pass
+
+    # ================= v3.4.1 本地 AI 工坊(自由切换直调 + 服务管理) =================
+    def open_ai_studio(self):
+        """多模态本地 AI 工坊(v4 令牌化双主题):
+        Tab 1「直接调用」:自由切换生图/生视频/TTS音频/STT转写/翻译/自定义服务直接运行,
+              图片实时缩略预览、音频/视频一键打开、结果一键发给主对话大脑继续编排。
+        Tab 2「服务管理」:19 套本地一键预设(ComfyUI/sd-server/Forge/Wan2.2/Kokoro/
+              Speaches/CosyVoice/LibreTranslate/DeepLX/本地翻译模型/自定义)、连通性测试、
+              ComfyUI API 工作流 JSON 导入、持久化到 ~/.ollama_agent/config.json。"""
+        T = self.T
+        S = self._ui_scale
+        px = lambda n: int(n * S)
+        win = tk.Toplevel(self.root)
+        win.title(_t("本地 AI 工坊 · 多模态直调与服务管理"))
+        win.geometry(self._scaled_geo(820, 680))
+        win.configure(bg=T["bg"])
+        self._theme_titlebar(win)
+        win.transient(self.root)
+        try:
+            self.style.configure(
+                "V4.TCombobox", fieldbackground=T["surface"],
+                background=T["surface"], foreground=T["text"],
+                arrowcolor=T["muted"], bordercolor=T["border"],
+                lightcolor=T["surface"], darkcolor=T["surface"],
+                padding=(px(8), px(4)))
+            self.style.map(
+                "V4.TCombobox",
+                fieldbackground=[("readonly", T["surface"])],
+                foreground=[("readonly", T["text"])],
+                bordercolor=[("focus", T["primary"])],
+                arrowcolor=[("active", T["primary"])])
+        except Exception:
+            pass
+
+        head = tk.Frame(win, bg=T["bg"])
+        head.pack(fill="x", padx=px(20), pady=(px(14), px(6)))
+        tk.Label(head, text="✦  " + _t("AI 工坊"), bg=T["bg"], fg=T["text"],
+                 font=v4.FONT_TITLE).pack(side="left")
+        v4.Icon(head, "×", win.destroy, T, font=(v4.DISPLAY_FAMILY, 13)).pack(side="right")
+
+        tabbar = tk.Frame(win, bg=T["bg"])
+        tabbar.pack(fill="x", padx=px(20), pady=(0, px(8)))
+        tk.Label(tabbar, text=_t("配置一次：既可在此自由切换直调，也可在对话里让文本大脑自动调度协同工作流"),
+                 bg=T["bg"], fg=T["faint"], font=v4.FONT_XS).pack(side="right")
+
+        body = tk.Frame(win, bg=T["bg"])
+        body.pack(fill="both", expand=True, padx=px(20), pady=(0, px(14)))
+        pane_run = tk.Frame(body, bg=T["bg"])
+        pane_cfg = tk.Frame(body, bg=T["bg"])
+
+        def _card(parent):
+            outer = tk.Frame(parent, bg=T["surface"], highlightthickness=1,
+                             highlightbackground=T["border"])
+            inner = tk.Frame(outer, bg=T["surface"])
+            inner.pack(fill="x", padx=px(14), pady=px(10))
+            return outer, inner
+
+        def _entry(parent, width=18, show=None):
+            wrap = tk.Frame(parent, bg=T["surface"], highlightthickness=1,
+                            highlightbackground=T["border"], highlightcolor=T["primary"])
+            e = tk.Entry(wrap, bg=T["surface"], fg=T["text"], insertbackground=T["text"],
+                         bd=0, highlightthickness=0, font=v4.FONT_SM, width=width)
+            if show:
+                e.configure(show=show)
+            e.pack(fill="x", padx=px(7), pady=px(4))
+            return wrap, e
+
+        def _lbl(parent, txt, fg="text", font=v4.FONT_SM):
+            return tk.Label(parent, text=txt, bg=T["surface"], fg=T[fg], font=font)
+
+        def _combo(parent, vals, width=14):
+            return ttk.Combobox(parent, values=vals, width=width,
+                                state="readonly", style="V4.TCombobox")
+
+        # ---------- Tab 1: 直接调用 ----------
+        c_top_o, c_top = _card(pane_run)
+        c_top_o.pack(fill="x")
+        r0 = tk.Frame(c_top, bg=T["surface"])
+        r0.pack(fill="x")
+        _lbl(r0, _t("服务类型")).pack(side="left")
+        kind_keys = list(local_ai.SERVICE_KINDS)
+        kind_disp = [f"{local_ai.KIND_LABELS[k][0 if _LANG == 'zh' else 1]} ({k})" for k in kind_keys]
+        run_kind = _combo(r0, kind_disp, 18)
+        run_kind.set(kind_disp[0])
+        run_kind.pack(side="left", padx=(px(8), px(14)))
+        _lbl(r0, _t("服务名称")).pack(side="left")
+        run_svc = _combo(r0, [], 28)
+        run_svc.pack(side="left", fill="x", expand=True, padx=(px(8), 0))
+
+        # 提示词 / 文本输入
+        prompt_wrap = tk.Frame(c_top, bg=T["surface"], highlightthickness=1,
+                               highlightbackground=T["border"])
+        prompt_wrap.pack(fill="x", pady=(px(8), px(6)))
+        run_prompt = tk.Text(prompt_wrap, height=4, bg=T["surface"], fg=T["text"],
+                             insertbackground=T["text"], bd=0, highlightthickness=0,
+                             wrap="word", font=v4.FONT_SM)
+        run_prompt.pack(fill="x", padx=px(8), pady=px(6))
+
+        # 条件参数区
+        opt_img = tk.Frame(c_top, bg=T["surface"])
+        _lbl(opt_img, "W×H", "muted", v4.FONT_XS).pack(side="left")
+        w_w, e_w = _entry(opt_img, 6); e_w.insert(0, "1024"); w_w.pack(side="left", padx=(px(6), px(4)))
+        w_h, e_h = _entry(opt_img, 6); e_h.insert(0, "1024"); w_h.pack(side="left", padx=(0, px(10)))
+        _lbl(opt_img, "Steps", "muted", v4.FONT_XS).pack(side="left")
+        w_st, e_st = _entry(opt_img, 4); e_st.insert(0, "20"); w_st.pack(side="left", padx=(px(6), px(10)))
+        _lbl(opt_img, _t("负向提示"), "muted", v4.FONT_XS).pack(side="left")
+        w_neg, e_neg = _entry(opt_img, 18); w_neg.pack(side="left", fill="x", expand=True, padx=(px(6), 0))
+
+        opt_tts = tk.Frame(c_top, bg=T["surface"])
+        _lbl(opt_tts, _t("音色"), "muted", v4.FONT_XS).pack(side="left")
+        w_v, e_v = _entry(opt_tts, 14); w_v.pack(side="left", padx=(px(6), px(10)))
+        _lbl(opt_tts, _t("语速"), "muted", v4.FONT_XS).pack(side="left")
+        w_sp, e_sp = _entry(opt_tts, 5); e_sp.insert(0, "1.0"); w_sp.pack(side="left", padx=(px(6), px(10)))
+        _lbl(opt_tts, _t("格式"), "muted", v4.FONT_XS).pack(side="left")
+        c_fmt = _combo(opt_tts, ["mp3", "wav", "opus"], 6); c_fmt.set("mp3")
+        c_fmt.pack(side="left", padx=(px(6), 0))
+
+        opt_stt = tk.Frame(c_top, bg=T["surface"])
+        _lbl(opt_stt, _t("音频文件"), "muted", v4.FONT_XS).pack(side="left")
+        w_au, e_au = _entry(opt_stt, 28); w_au.pack(side="left", fill="x", expand=True, padx=(px(6), px(6)))
+        def _pick_audio():
+            p = filedialog.askopenfilename(parent=win, filetypes=[("Audio", "*.wav *.mp3 *.flac *.m4a *.ogg"), ("All", "*.*")])
+            if p:
+                e_au.delete(0, "end"); e_au.insert(0, p)
+        v4.Pill(opt_stt, _t("浏览"), _pick_audio, T, kind="surface", h=26, padx=10, font=v4.FONT_XS).pack(side="left", padx=(0, px(8)))
+        _lbl(opt_stt, "Lang", "muted", v4.FONT_XS).pack(side="left")
+        w_sl, e_sl = _entry(opt_stt, 6); e_sl.insert(0, "zh"); w_sl.pack(side="left", padx=(px(6), 0))
+
+        opt_tr = tk.Frame(c_top, bg=T["surface"])
+        _lbl(opt_tr, _t("源语言"), "muted", v4.FONT_XS).pack(side="left")
+        w_src, e_src = _entry(opt_tr, 10); e_src.insert(0, "auto"); w_src.pack(side="left", padx=(px(6), px(12)))
+        _lbl(opt_tr, _t("目标语言"), "muted", v4.FONT_XS).pack(side="left")
+        w_tgt, e_tgt = _entry(opt_tr, 12); e_tgt.insert(0, "en"); w_tgt.pack(side="left", padx=(px(6), 0))
+
+        r_out = tk.Frame(c_top, bg=T["surface"])
+        r_out.pack(fill="x", pady=(px(6), 0))
+        _lbl(r_out, _t("输出路径"), "muted", v4.FONT_XS).pack(side="left")
+        w_out, e_out = _entry(r_out, 22); w_out.pack(side="left", fill="x", expand=True, padx=(px(6), px(10)))
+
+        studio_state = {"last": None, "img_ref": None, "svc_ids": []}
+
+        def _cur_kind():
+            idx = max(0, run_kind.current())
+            return kind_keys[idx]
+
+        def _refresh_run_svcs(_e=None):
+            k = _cur_kind()
+            for fr in (opt_img, opt_tts, opt_stt, opt_tr):
+                fr.pack_forget()
+            if k in ("image", "video"):
+                opt_img.pack(fill="x", pady=(0, px(4)), before=r_out)
+            elif k == "tts":
+                opt_tts.pack(fill="x", pady=(0, px(4)), before=r_out)
+            elif k == "stt":
+                opt_stt.pack(fill="x", pady=(0, px(4)), before=r_out)
+            elif k == "translate":
+                opt_tr.pack(fill="x", pady=(0, px(4)), before=r_out)
+            svcs = local_ai.list_services(kind=k, enabled_only=True)
+            if k == "stt" and not any(s["protocol"] == "builtin_sherpa" for s in svcs):
+                svcs = list(svcs) + [{"id": "builtin_sherpa", "name": "Built-in Sherpa STT", "is_default": not svcs}]
+            studio_state["svc_ids"] = [s["id"] for s in svcs]
+            labels = [s["name"] + (" ★" if s.get("is_default") else "") for s in svcs]
+            run_svc["values"] = labels
+            run_svc.set(labels[0] if labels else _t("(未配置，请先在服务管理中添加)"))
+        run_kind.bind("<<ComboboxSelected>>", _refresh_run_svcs)
+
+        # 结果展示区
+        c_res_o, c_res = _card(pane_run)
+        c_res_o.pack(fill="both", expand=True, pady=(px(10), 0))
+        res_status = _lbl(c_res, _t("就绪"), "muted", v4.FONT_XS)
+        res_status.pack(anchor="w")
+        res_img_lbl = tk.Label(c_res, bg=T["surface"], bd=0)
+        res_img_lbl.pack(anchor="w", pady=(px(4), 0))
+        res_txt = tk.Text(c_res, height=8, bg=T["surface"], fg=T["text"],
+                          bd=0, highlightthickness=0, wrap="word", font=v4.FONT_SM)
+        res_txt.pack(fill="both", expand=True, pady=(px(4), 0))
+
+        def _open_studio_out():
+            last = studio_state.get("last")
+            if not last or not last.get("output_path"):
+                return
+            fp = os.path.join(self.wd_dir(), last["output_path"])
+            if os.path.exists(fp):
+                subprocess.Popen(_open_doc_cmd(fp))
+
+        def _send_studio_to_chat():
+            last = studio_state.get("last")
+            if not last:
+                return
+            if last.get("output_path"):
+                fp = os.path.join(self.wd_dir(), last["output_path"])
+                if os.path.exists(fp):
+                    self._attach_paths([fp], already_copied=True)
+                snippet = f"请基于工作区产物 {last['output_path']} 继续处理："
+            else:
+                snippet = "请基于以下结果继续处理：\n" + str(last.get("text") or "")
+            try:
+                self._set_input_hint(False)
+                self.input.delete("1.0", "end")
+                self.input.insert("1.0", snippet)
+                self.input.focus_set()
+            except Exception:
+                pass
+            win.destroy()
+
+        def _run_direct():
+            k = _cur_kind()
+            idx = run_svc.current()
+            sid = studio_state["svc_ids"][idx] if 0 <= idx < len(studio_state["svc_ids"]) else None
+            txt_in = run_prompt.get("1.0", "end-1c").strip()
+            params = {"prompt": txt_in, "text": txt_in,
+                      "output_path": e_out.get().strip() or None}
+            if k in ("image", "video"):
+                params["width"] = int(e_w.get().strip() or 1024)
+                params["height"] = int(e_h.get().strip() or 1024)
+                params["steps"] = int(e_st.get().strip() or 20)
+                if e_neg.get().strip():
+                    params["negative_prompt"] = e_neg.get().strip()
+            elif k == "tts":
+                if e_v.get().strip():
+                    params["voice"] = e_v.get().strip()
+                params["speed"] = float(e_sp.get().strip() or 1.0)
+                params["format"] = c_fmt.get() or "mp3"
+            elif k == "stt":
+                params["audio_path"] = e_au.get().strip()
+                if e_sl.get().strip():
+                    params["language"] = e_sl.get().strip()
+            elif k == "translate":
+                params["source_lang"] = e_src.get().strip() or "auto"
+                params["target_lang"] = e_tgt.get().strip() or "en"
+            res_status.configure(text=_t("执行中…"), fg=T["primary"])
+            res_img_lbl.configure(image="")
+            studio_state["img_ref"] = None
+            res_txt.delete("1.0", "end")
+
+            def _worker():
+                try:
+                    res = local_ai.invoke_service(kind=k, service_ref=sid,
+                                                  workdir=self.wd_dir(), **params)
+                    def _ok():
+                        if not win.winfo_exists():
+                            return
+                        studio_state["last"] = res
+                        el = (res.get("meta") or {}).get("elapsed_sec", 0)
+                        st_s = f"✓ {res['service_name']} ({el}s)"
+                        if res.get("output_path"):
+                            st_s += f"  →  {res['output_path']}"
+                        res_status.configure(text=st_s, fg=T["ok"])
+                        if res.get("output_path") and res["kind"] == "image":
+                            try:
+                                from PIL import Image, ImageTk
+                                im = Image.open(os.path.join(self.wd_dir(), res["output_path"]))
+                                im.thumbnail((360, 220))
+                                photo = ImageTk.PhotoImage(im)
+                                studio_state["img_ref"] = photo
+                                res_img_lbl.configure(image=photo)
+                            except Exception:
+                                pass
+                        if res.get("text"):
+                            res_txt.insert("1.0", res["text"])
+                        elif res.get("output_path"):
+                            res_txt.insert("1.0", f"产物已保存至: {os.path.join(self.wd_dir(), res['output_path'])}")
+                    self.root.after(0, _ok)
+                except Exception as exc:
+                    err_s = str(exc)
+                    self.root.after(0, lambda: win.winfo_exists() and (
+                        res_status.configure(text="✗ " + err_s[:140], fg=T["danger"]),
+                        res_txt.insert("1.0", err_s),
+                    ))
+            threading.Thread(target=_worker, daemon=True).start()
+
+        v4.Pill(r_out, "▶ " + _t("执行"), _run_direct, T, kind="primary", h=28, padx=14, font=v4.FONT_XS).pack(side="left", padx=(0, px(6)))
+        v4.Pill(r_out, _t("打开输出"), _open_studio_out, T, kind="surface", h=28, padx=10, font=v4.FONT_XS).pack(side="left", padx=(0, px(6)))
+        v4.Pill(r_out, _t("发给对话大脑"), _send_studio_to_chat, T, kind="surface", h=28, padx=10, font=v4.FONT_XS).pack(side="left")
+
+        # ---------- Tab 2: 服务管理 ----------
+        pbar = tk.Frame(pane_cfg, bg=T["bg"])
+        pbar.pack(fill="x", pady=(0, px(8)))
+        preset_names = [p["preset"] for p in local_ai.SERVICE_PRESETS]
+        preset_cb = _combo(pbar, preset_names, 36)
+        preset_cb.set(preset_names[0])
+        preset_cb.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
+
+        split = tk.Frame(pane_cfg, bg=T["bg"])
+        split.pack(fill="both", expand=True)
+        left_o, left_in = _card(split)
+        left_o.pack(side="left", fill="y", padx=(0, px(10)))
+        left_o.configure(width=px(240))
+        left_o.pack_propagate(False)
+        svc_lb = tk.Listbox(left_in, bg=T["surface"], fg=T["text"],
+                            selectbackground=T["primary"], selectforeground=T["primary_text"],
+                            bd=0, highlightthickness=0, font=v4.FONT_SM)
+        svc_lb.pack(fill="both", expand=True)
+
+        right_o, right_in = _card(split)
+        right_o.pack(side="left", fill="both", expand=True)
+        right_in.columnconfigure(1, weight=1)
+
+        def _row(r, label_txt, widget):
+            _lbl(right_in, label_txt, "muted", v4.FONT_XS).grid(row=r, column=0, sticky="w", pady=px(4), padx=(0, px(10)))
+            widget.grid(row=r, column=1, sticky="ew", pady=px(4))
+
+        w_sid, f_sid = _entry(right_in, 24); _row(0, "ID", w_sid)
+        w_snm, f_snm = _entry(right_in, 24); _row(1, _t("服务名称"), w_snm)
+        f_sk = _combo(right_in, kind_keys, 16); f_sk.set("image"); _row(2, _t("服务类型"), f_sk)
+        f_sp = _combo(right_in, list(local_ai.PROTOCOLS_BY_KIND["image"]), 24); f_sp.set("comfyui_image"); _row(3, _t("协议"), f_sp)
+        w_surl, f_surl = _entry(right_in, 28); _row(4, _t("端点"), w_surl)
+        w_smod, f_smod = _entry(right_in, 24); _row(5, _t("模型"), w_smod)
+        w_svoi, f_svoi = _entry(right_in, 24); _row(6, _t("音色"), w_svoi)
+        w_skey, f_skey = _entry(right_in, 24, show="•"); _row(7, "API Key", w_skey)
+
+        wf_row = tk.Frame(right_in, bg=T["surface"])
+        w_swf, f_swf = _entry(wf_row, 20); w_swf.pack(side="left", fill="x", expand=True, padx=(0, px(6)))
+        def _pick_wf():
+            p = filedialog.askopenfilename(parent=win, filetypes=[("ComfyUI API JSON", "*.json"), ("All", "*.*")])
+            if p:
+                f_swf.delete(0, "end"); f_swf.insert(0, p)
+        v4.Pill(wf_row, _t("浏览"), _pick_wf, T, kind="surface", h=26, padx=10, font=v4.FONT_XS).pack(side="left")
+        _row(8, _t("工作流 JSON"), wf_row)
+
+        en_var = tk.BooleanVar(value=True)
+        def_var = tk.BooleanVar(value=True)
+        chk_row = tk.Frame(right_in, bg=T["surface"])
+        tk.Checkbutton(chk_row, text=_t("启用"), variable=en_var, bg=T["surface"], fg=T["text"],
+                       selectcolor=T["surface"], activebackground=T["surface"], font=v4.FONT_XS).pack(side="left", padx=(0, px(12)))
+        tk.Checkbutton(chk_row, text=_t("设为默认"), variable=def_var, bg=T["surface"], fg=T["text"],
+                       selectcolor=T["surface"], activebackground=T["surface"], font=v4.FONT_XS).pack(side="left")
+        _row(9, _t("状态"), chk_row)
+
+        cfg_msg = _lbl(right_in, "", "muted", v4.FONT_XS)
+        cfg_msg.grid(row=10, column=0, columnspan=2, sticky="w", pady=(px(4), px(4)))
+
+        cfg_list_cache = []
+
+        def _sync_cfg_protos(sel=None):
+            k = f_sk.get() or "image"
+            ps = list(local_ai.PROTOCOLS_BY_KIND.get(k, ()))
+            f_sp["values"] = ps
+            f_sp.set(sel if sel in ps else (ps[0] if ps else ""))
+        f_sk.bind("<<ComboboxSelected>>", lambda _e: _sync_cfg_protos())
+
+        def _fill_cfg(s):
+            for ent, val in ((f_sid, s.get("id", "")), (f_snm, s.get("name", "")),
+                             (f_surl, s.get("base_url", "")), (f_smod, s.get("model", "")),
+                             (f_svoi, s.get("voice", "")), (f_skey, ""),
+                             (f_swf, s.get("workflow_path", ""))):
+                ent.delete(0, "end"); ent.insert(0, str(val or ""))
+            f_sk.set(s.get("kind", "image"))
+            _sync_cfg_protos(s.get("protocol"))
+            en_var.set(s.get("enabled", True))
+            def_var.set(bool(s.get("is_default", False)))
+
+        def _reload_cfg_list():
+            cfg_list_cache[:] = local_ai.list_services()
+            svc_lb.delete(0, "end")
+            for s in cfg_list_cache:
+                mark = " ★" if s["is_default"] else ""
+                off = " [停用]" if not s["enabled"] else ""
+                svc_lb.insert("end", f"[{s['kind']}] {s['name']}{mark}{off}")
+            _refresh_run_svcs()
+
+        def _on_lb_select(_e=None):
+            sel = svc_lb.curselection()
+            if sel and 0 <= sel[0] < len(cfg_list_cache):
+                _fill_cfg(cfg_list_cache[sel[0]])
+                cfg_msg.configure(text="")
+        svc_lb.bind("<<ListboxSelect>>", _on_lb_select)
+
+        def _load_preset():
+            idx = max(0, preset_cb.current())
+            p = dict(local_ai.SERVICE_PRESETS[idx])
+            p["id"] = ""
+            p["is_default"] = True
+            _fill_cfg(p)
+            cfg_msg.configure(text=_t("已载入预设，核对地址/模型后点「保存服务」"), fg=T["primary"])
+        v4.Pill(pbar, "＋ " + _t("载入预设"), _load_preset, T, kind="surface", h=28, padx=12, font=v4.FONT_XS).pack(side="left")
+
+        def _collect_cfg():
+            return {
+                "id": f_sid.get().strip(), "name": f_snm.get().strip(),
+                "kind": f_sk.get().strip(), "protocol": f_sp.get().strip(),
+                "base_url": f_surl.get().strip(), "model": f_smod.get().strip(),
+                "voice": f_svoi.get().strip(), "api_key": f_skey.get().strip(),
+                "workflow_path": f_swf.get().strip(),
+                "enabled": bool(en_var.get()), "is_default": bool(def_var.get()),
+            }
+
+        def _save_cfg():
+            try:
+                saved = local_ai.upsert_service(_collect_cfg())
+                _reload_cfg_list()
+                _fill_cfg(saved)
+                cfg_msg.configure(text=f"✓ 已保存: {saved['name']} ({saved['id']})", fg=T["ok"])
+            except Exception as exc:
+                cfg_msg.configure(text=f"✗ {exc}", fg=T["danger"])
+
+        def _del_cfg():
+            sid = f_sid.get().strip()
+            if sid and local_ai.delete_service(sid):
+                _reload_cfg_list()
+                cfg_msg.configure(text=f"已删除: {sid}", fg=T["muted"])
+
+        def _probe_cfg():
+            snap = _collect_cfg()
+            cfg_msg.configure(text="探测中…", fg=T["primary"])
+            def _pw():
+                r = local_ai.probe_service(snap, timeout=5)
+                self.root.after(0, lambda: win.winfo_exists() and cfg_msg.configure(
+                    text=(("✓ " if r["ok"] else "✗ ") + r["detail"]),
+                    fg=(T["ok"] if r["ok"] else T["danger"]),
+                ))
+            threading.Thread(target=_pw, daemon=True).start()
+
+        btn_row = tk.Frame(right_in, bg=T["surface"])
+        btn_row.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(px(6), 0))
+        v4.Pill(btn_row, _t("测试连接"), _probe_cfg, T, kind="surface", h=28, padx=12, font=v4.FONT_XS).pack(side="left", padx=(0, px(6)))
+        v4.Pill(btn_row, _t("删除服务"), _del_cfg, T, kind="ghost", h=28, padx=10, font=v4.FONT_XS).pack(side="left")
+        v4.Pill(btn_row, _t("保存服务"), _save_cfg, T, kind="primary", h=28, padx=16, font=v4.FONT_XS).pack(side="right")
+
+        # 切换标签
+        tab_btns = {}
+        def _show_tab(which):
+            pane_run.pack_forget(); pane_cfg.pack_forget()
+            (pane_run if which == "run" else pane_cfg).pack(fill="both", expand=True)
+            tab_btns["run"].set_kind("primary" if which == "run" else "surface")
+            tab_btns["cfg"].set_kind("primary" if which == "cfg" else "surface")
+
+        tab_btns["run"] = v4.Pill(tabbar, _t("直接调用"), lambda: _show_tab("run"), T, kind="primary", h=28, padx=14, font=v4.FONT_XS)
+        tab_btns["run"].pack(side="left", padx=(0, px(6)))
+        tab_btns["cfg"] = v4.Pill(tabbar, _t("服务管理"), lambda: _show_tab("cfg"), T, kind="surface", h=28, padx=14, font=v4.FONT_XS)
+        tab_btns["cfg"].pack(side="left")
+
+        _reload_cfg_list()
+        _show_tab("run" if local_ai.has_any_service() else "cfg")
+        win.bind("<Escape>", lambda e: win.destroy())
 
     # ================= 关于 / 欢迎 =================
     def show_about(self):

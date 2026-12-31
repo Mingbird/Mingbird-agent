@@ -78,6 +78,7 @@ python ollama_agent.py <model> <taskfile> <workdir>
 | `ollama_exe` | `ollama.exe` 完整路径。留空 `""` = 自动检测(PATH 或常见安装目录)。 |
 | `ollama_env` | 启动 Ollama 时的**额外环境变量**(按你机器配置,如 AMD 核显加速 `{"OLLAMA_IGPU_ENABLE": "1"}`)。 |
 | `models` | 模型**显示名→tag** 映射,给模型起友好名(可选)。未配置的模型在下拉框显示原始 tag。 |
+| `ai_services` | 本地多模态 AI 服务列表(生图/生视频/TTS/STT/翻译/自定义),支持桌面与 WebUI「AI 工坊」直连及文本 AI 大脑调度(见 `local_ai.py`)。 |
 
 环境变量可覆盖:`OLLAMA_HOST`(API 地址)、`OLLAMA_BIN`(ollama.exe 路径)。
 
@@ -113,8 +114,8 @@ python ollama_agent.py <model> <taskfile> <workdir>
 ### 核心工具(9 个,默认可用)
 `create_file` `read_file` `edit_file` `list_dir` `run_bash` `todo` `skills` `enable_tools` `finish`
 
-### 高级工具(8 个,按需 enable)
-`append_file` `delete_file` `search_files` `web_search` `web_fetch` `memory_store` `memory_recall` `mcp_call`
+### 高级工具(按需 enable / 类别路由)
+`append_file` `delete_file` `search_files` `web_search` `web_fetch` `memory_store` `memory_recall` `mcp_call`；配置 `ai_services` 后新增多模态编排工具：`list_ai_services` `generate_image` `generate_video` `text_to_speech` `speech_to_text` `translate_text` `call_ai_service`
 
 ### 技能库(11 个)
 `test_driven` `bug_fix` `markdown_report` `git_workflow` `security_review` `refactor` `performance` `architecture` `documentation` `code_review` `python_best_practices`

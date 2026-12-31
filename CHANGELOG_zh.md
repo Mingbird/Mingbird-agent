@@ -1,5 +1,24 @@
 # 变更日志 (CHANGELOG)
 
+## v3.4.1 (2026-12-31)
+
+本地模型 Harness 深度进化 + 本地多模态 AI 工坊版——一方面围绕 2–9B 本地小模型在真实编辑、工具调用与 KV 缓存复用上的高频痛点做系统性补强,另一方面新增统一本地多模态服务层(`local_ai.py`)与双端 **AI 工坊**(桌面 GUI + WebUI),全面兼容本地部署的生图、生视频、TTS 语音合成、STT 语音转写、翻译与自定义工作流服务,支持**自由切换直接调用**与**文本 AI 作为大脑编排复杂工作流**双模式。测试 **866 项全绿**(838 + 28 新增,双跑与镜像环境验证)。
+
+### ✨ 上线
+- **本地多模态 AI 服务注册中心(`local_ai.py`)**:在 `~/.ollama_agent/config.json`(`ai_services`)统一管理 6 类本地 AI 服务(`image` / `video` / `tts` / `stt` / `translate` / `custom`),内置 19 个一键预设,覆盖 ComfyUI(Flux / Wan2.2 / LTX / Hunyuan / 自定义工作流,打通 `/prompt`+`/history`+`/view`+`/upload/image`)、`sd-server` 与 OpenAI `/v1/images/generations`、A1111/Forge `/sdapi/v1/txt2img`、OpenAI `/v1/videos/generations` 异步轮询、Kokoro-FastAPI / Speaches / CosyVoice / Fish-Speech TTS、Speaches / faster-whisper STT 及内置 `builtin_sherpa`、LibreTranslate、DeepLX、本地 Ollama/OpenAI LLM 翻译与自定义 HTTP 模板。全部本地请求经 `appconfig.local_open` 绕过系统代理,公开读取路径自动脱敏 API Key;断网模式下自动放行本机回环(`127.0.0.1`/`localhost`/`::1`)与内置离线模型、拦截远程 URL。
+- **双端 AI 工坊(桌面 GUI + WebUI)——自由切换直接调用模式**:桌面端 `agent_gui.py`(双主题令牌弹窗 + PIL 缩略图预览与产物打开)与浏览器端 `webui/static/index.html`(`<dialog id="studiodlg">` + 图片/音频/视频/文本实时预览,产物经工作目录边界隔离的 `/api/workspace_file` 安全读取)均上线「AI 工坊」,支持自由切换服务直接运行、一键将产物送回对话继续由大脑加工、预设一键接入、ComfyUI 工作流 JSON 选择与实时连通性测试(`/api/ai_services`、`/api/ai_services/probe`、`/api/ai_services/run`)。
+- **文本 AI 当大脑编排复杂工作流**:新增 7 个按需加载的多模态工具(`list_ai_services`、`generate_image`、`generate_video`、`text_to_speech`、`speech_to_text`、`translate_text`、`call_ai_service`,归属 `多模态` 类别,仅在已配置服务时路由)及内置渐进式技能 `skills/multimodal_workflow.md`(内置技能增至 18 个)。未配置任何多模态服务时零额外注入,出厂静态 prefill 钉严格锁在 **1319**;已配置服务时仅在主代理 `system_prompt()`(不含子代理沙箱)动态追加一行可用服务摘要,让文本 AI 大脑直接串联翻译、生图、生视频、配音等多步流水线。
+- **四级容错 `edit_file`(`_apply_smart_edit`)**:一级精确原文匹配(保留字面 `\n`/`\t`);二级 CRLF/LF 与转义回落并完整保留原文件换行风格;三级(3a 行尾空白归一化 + 3b 缩进容错唯一匹配,自动对 `new` 做相对缩进对齐,多处歧义直接拒绝);四级高置信唯一模糊块匹配(相似度 ≥0.85 且与次优差距 ≥0.08);失配时自动返回最接近片段与行号,大幅减少小模型改文件反复碰壁。
+- **工具调用解析、参数容错与 KV 前缀稳定**:支持 `re.findall` 多块 `<tool_call>` 解析、Qwen3/Llama 常见 XML `<function=name><parameter=k>v</parameter></function>` 标签解析、跨文本与 OpenAI 原生/SSE 流的 JSON 轻度修复(不可修复的 `{"_raw": ...}` 在 `agent_loop` 显式退回并给语法修正引导)、安全参数别名归一(`file_path`→`path`、`old_string`→`old`、`cmd`→`command` 等);`tools_for_categories` 固定规范工具序并对 MCP 工具排序,保护 llama.cpp / Ollama / vLLM 的 KV 缓存前缀复用;补充 OpenAI 兼容/云端 `cached_prompt_tokens` 命中遥测;`search_files` 增强忽略大小写回落、非法正则字面回落与 `.mingbird/scratch` 优先检索。
+
+### 🔧 修复
+- **`edit_file` 改写 Windows 文件破坏 CRLF 与缩进脆弱问题**:`edit_file` 此前经通用换行读取文件(把 `\r\n` 静默改写成 `\n`),且对 2B–9B 模型常见的缩进偏差直接硬失败;现改用 `newline=""` 原样读取并结合多级容错匹配保留原换行符。
+- **WebUI 状态探测在系统代理下的误报**:`webui/server.py` 的 `/api/status` 此前直接调用 `urllib.request.urlopen` 探测本地 Ollama/OpenAI 服务,在系统代理开启时会被拦截误报离线;现已统一收敛至 `appconfig.local_open`。
+
+### 🧱 工程
+- 测试套件 **866 项全绿**,双跑与镜像环境(系统代理开 + 隔离 `MINGBIRD_HOME`)全过;新增 28 钉(`tests/test_v341_harness.py` 17 项 + `tests/test_v341_local_ai.py` 11 项),出厂 prefill 钉严格守在 1319。
+- 超越桩的实机验证:真实 Tk GUI + AI 工坊深/浅双主题渲染冒烟通过;本机真实 `qwen3.5:4b`(Ollama,`offline_mode=True`)在 56.3 秒内自主编排“翻译 → 生图 → TTS 配音”三步流水线,真实落盘并校验 PNG/MP3 产物。
+
 ## v3.3.3 (2026-12-09)
 
 意图判定修复——来自 issue #8:一句"调用工具,做一个鹅鹕骑自行车的svg"被判成问答,工具被卸掉,模型只能答"没有文件写入的工具"。本版把"问答 / 任务"的区分从**靠关键词一次猜对**改成**猜错也能自救**:判定只认正面证据,两边都没证据的短句交给模型看着全套工具自己决定。测试 **838 项全绿**(794 + 44 新增,双跑验证)。

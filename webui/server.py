@@ -35,6 +35,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)                     # repo root (ollama_agent.py lives here)
 AGENT_PY = os.path.join(ROOT, "ollama_agent.py")
 import appconfig                # 统一配置层(AGENT_HOME/模型映射/去重规则与 Tk 同源)
+import local_ai                 # v3.4.1:多模态本地 AI 服务注册表与统一调用引擎
+import mimetypes
 STATIC = os.path.join(HERE, "static")
 DEFAULT_TASKS = os.path.join(os.path.expanduser("~"), "agent_tasks")
 PREFS_FILE = os.path.join(appconfig.AGENT_HOME, "gui_prefs.json")   # 与桌面版共用设置(遵循 MINGBIRD_HOME)
@@ -344,11 +346,12 @@ class Handler(BaseHTTPRequestHandler):
                 _lb = appconfig.backend_openai()
                 if _lb:
                     # v2.1.1 OpenAI 兼容引擎:GET /models(OpenAI 形态)→ 归一成 tags 形态
-                    r = json.loads(_ur.urlopen(_lb["base_url"] + "/models", timeout=3).read())
+                    # v3.4.1:统一经 appconfig.local_open 回环直连,避免系统代理阻断本地引擎
+                    r = json.loads(appconfig.local_open(_lb["base_url"] + "/models", timeout=3).read())
                     entries = [{"name": x.get("id")} for x in (r.get("data") or []) if x.get("id")]
                 else:
                     host = appconfig.ollama_host().rstrip("/")
-                    r = json.loads(_ur.urlopen(host + "/api/tags", timeout=3).read())
+                    r = json.loads(appconfig.local_open(host + "/api/tags", timeout=3).read())
                     entries = r.get("models", [])
                 ollama_ok = True
             except Exception:
@@ -361,9 +364,29 @@ class Handler(BaseHTTPRequestHandler):
                 "session": STATE.get("session"), "workdir": _workdir(),
                 "offline": bool(appconfig.offline_mode()),
                 "cloud": _cloud_public(),
+                "ai_services_count": len(local_ai.list_services(enabled_only=True)),
                 "ask_pending": STATE.get("ask_pending", False),
                 "prefs": {k: prefs.get(k) for k in ("ctx", "temp", "num_predict", "think", "sys_enable", "sys_text", "ui_mode")},
             }, ensure_ascii=False))
+        if u.path == "/api/ai_services":
+            return self._send(200, json.dumps({
+                "services": local_ai.public_services(),
+                "presets": local_ai.SERVICE_PRESETS,
+                "kinds": list(local_ai.SERVICE_KINDS),
+                "protocols": {k: list(v) for k, v in local_ai.PROTOCOLS_BY_KIND.items()},
+                "kind_labels": local_ai.KIND_LABELS,
+                "protocol_labels": local_ai.PROTOCOL_LABELS,
+            }, ensure_ascii=False))
+        if u.path == "/api/workspace_file":
+            from urllib.parse import parse_qs
+            qs = parse_qs(u.query)
+            rel = (qs.get("path") or [""])[0]
+            wd = os.path.realpath(_workdir())
+            target = os.path.realpath(os.path.join(wd, rel))
+            if not rel or (target != wd and not target.startswith(wd + os.sep)) or not os.path.isfile(target):
+                return self._send(404, "{}")
+            mime = mimetypes.guess_type(target)[0] or "application/octet-stream"
+            return self._send(200, open(target, "rb").read(), mime)
         if u.path == "/api/sessions":
             return self._send(200, json.dumps({"sessions": _session_rows()},
                                               ensure_ascii=False))
@@ -490,6 +513,39 @@ class Handler(BaseHTTPRequestHandler):
                     prefs[k] = body[k]
             _prefs_save(prefs)
             return self._send(200, json.dumps({"prefs": prefs}))
+        if u.path == "/api/ai_services":
+            act = str(body.get("action") or "upsert").lower()
+            try:
+                if act == "delete":
+                    local_ai.delete_service(str(body.get("id") or ""))
+                elif act == "set_default":
+                    local_ai.set_default_service(str(body.get("id") or ""))
+                else:
+                    svc = body.get("service") if isinstance(body.get("service"), dict) else body
+                    local_ai.upsert_service(svc)
+                return self._send(200, json.dumps(
+                    {"ok": True, "services": local_ai.public_services()}, ensure_ascii=False))
+            except local_ai.LocalAIError as e:
+                return self._send(400, json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        if u.path == "/api/ai_services/probe":
+            target = body.get("service") if isinstance(body.get("service"), dict) else str(body.get("id") or "")
+            res = local_ai.probe_service(target, timeout=5)
+            return self._send(200, json.dumps(res, ensure_ascii=False))
+        if u.path == "/api/ai_services/run":
+            from urllib.parse import quote
+            params = dict(body.get("params") or body)
+            kind = params.pop("kind", None)
+            svc_ref = params.pop("service", None) or params.pop("service_id", None)
+            params.pop("params", None)
+            try:
+                res = local_ai.invoke_service(
+                    kind=kind, service_ref=svc_ref, workdir=_workdir(), **params)
+                if res.get("output_path"):
+                    rel_u = res["output_path"].replace("\\", "/")
+                    res["preview_url"] = "/api/workspace_file?path=" + quote(rel_u, safe="/")
+                return self._send(200, json.dumps(res, ensure_ascii=False))
+            except local_ai.LocalAIError as e:
+                return self._send(400, json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         return self._send(404, "{}")
 
 
