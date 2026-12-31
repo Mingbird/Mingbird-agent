@@ -1,5 +1,21 @@
 # Changelog
 
+## v3.4.2 (2026-12-31)
+
+Local tool-call reasoning replay release (issue #9 / PR #10, contributed by @yonosomu) — fixes the loss of explicit `reasoning_content` across tool-result turns on local OpenAI-compatible servers (such as `llama.cpp` with thinking enabled), with strict loopback-only opt-in and structural isolation from persisted files and remote endpoints. **882 tests green** (866 + 16 new, double-run & mirrored-environment verified).
+
+### ✨ Added
+- **Loopback-only opt-in `reasoning_content` replay (`local_backend.replay_reasoning: true`)**: defaults to off; double-gated in both `appconfig.local_backend()` and `_call_openai_local()` by strict `replay_reasoning is True` and `appconfig.is_loopback_url(base_url)` (`127.0.0.1` / `localhost` / `::1`), bound to the exact `(base_url, model)` tuple.
+- **Transient `_LocalToolTurn(dict)` wrapper**: stores `target` and `reasoning` as Python attributes rather than dict keys, so `json.dumps()` structurally excludes them from `.agent_state.json` checkpoints, `<session>.json`, `<session>.transcript.jsonl`, compaction summary payloads, and Ollama requests; `_end_tool_replay` strips wrappers back to plain `dict` on `agent_loop` exit so interactive sessions never leak reasoning into the next task.
+- **Context-budget & compaction integration**: `_message_text_tokens` includes transient `reasoning` in `_estimate_messages_tokens` and `_tail_by_tokens`; `_tail_by_tokens` keeps a retained `tool` result paired with its preceding `_LocalToolTurn` assistant call; L1 compaction preserves `_LocalToolTurn` while L2/L3 summaries exclude reasoning.
+
+### 🔧 Fixed
+- **Dropped `reasoning_content` between tool calls on local OpenAI-compatible backends (issue #9)**: both `_openai_normalize_message` (non-streaming & JSON-body fallback) and `_openai_stream_sse` (streaming) now preserve the server's explicit `reasoning_content` field separately while keeping inline `<think>` text and the `reasoning` alias display-only; `_cloud_to_openai_messages(..., replay_to=...)` replays it only to the matching loopback endpoint and model (never to `_call_cloud` or remote servers).
+- **Desktop Settings opt-in preservation (`agent_gui.py`)**: saving Settings on the same OpenAI-compatible endpoint preserves `"replay_reasoning": true`; switching to a different endpoint drops it automatically.
+
+### 🧱 Engineering
+- Suite **882 green**, double-run and mirrored-environment verified (system proxy on + isolated `MINGBIRD_HOME`); 16 new regression pins in `tests/test_issue9_tool_reasoning.py` (streaming / non-streaming / JSON fallback round-trip, loopback & strict-boolean gates, display-only exclusion, endpoint/model/cloud/ollama binding, L1/L2/L3 compaction & token accounting, and plain-answer replay reset); factory static prefill pin strictly unchanged at 1319.
+
 ## v3.4.1 (2026-12-31)
 
 Local-harness deep upgrade & local multimodal AI hub — upgrades how 2–9B local models edit files, emit tool calls, and reuse local KV caches, and adds a unified multimodal service registry (`local_ai.py`) + **AI Studio** (Desktop GUI & Web UI) supporting both direct free-switching invocation and text-AI-as-brain workflow orchestration across locally deployed image, video, TTS, STT, translation, and custom AI services. **866 tests green** (838 + 28 new, double-run & mirrored-environment verified).

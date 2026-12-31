@@ -1,5 +1,21 @@
 # 变更日志 (CHANGELOG)
 
+## v3.4.2 (2026-12-31)
+
+本地工具调用推理回传修复版（issue #9 / PR #10，由 @yonosomu 贡献）——修复本地 OpenAI 兼容服务端（如开启思考的 `llama.cpp`）在工具调用返回结果后丢弃 `reasoning_content` 的问题，采用严格回环限定的按需开关与结构级落盘/远端隔离。测试 **882 项全绿**（866 + 16 新增，双跑与镜像环境验证）。
+
+### ✨ 上线
+- **回环限定按需回传（`local_backend.replay_reasoning: true`）**：默认关闭；在 `appconfig.local_backend()` 与 `_call_openai_local()` 双重校验严格布尔值 `replay_reasoning is True` 与 `appconfig.is_loopback_url(base_url)`（`127.0.0.1` / `localhost` / `::1`），并严格绑定到同一 `(base_url, model)`。
+- **内存态 `_LocalToolTurn(dict)` 包装**：将 `target` 与 `reasoning` 存于实例属性而非字典键，使 `json.dumps()` 从结构上天然排除该字段，确保 `.agent_state.json` 检查点、`<session>.json`、`<session>.transcript.jsonl`、压缩摘要载荷与 Ollama 请求均不落盘/不外泄；`agent_loop` 返回时经 `_end_tool_replay` 还原为普通 `dict`，避免交互式会话跨任务串味。
+- **上下文预算与压缩协同**：`_message_text_tokens` 将临时 `reasoning` 计入 `_estimate_messages_tokens` 与 `_tail_by_tokens`；`_tail_by_tokens` 保留近期 `tool` 结果时同步保住其前序 `_LocalToolTurn` 助手调用；L1 压缩保留实例属性，L2/L3 摘要自动排除推理内容。
+
+### 🔧 修复
+- **本地 OpenAI 兼容后端工具调用轮间丢弃 `reasoning_content`（issue #9）**：`_openai_normalize_message`（非流式及 JSON 回落）与 `_openai_stream_sse`（流式）单独保留服务端显式返回的 `reasoning_content`，正文行内 `<think>` 与 `reasoning` 别名保持仅展示不回传；`_cloud_to_openai_messages(..., replay_to=...)` 仅向匹配的回环端点与模型回传（绝不发往 `_call_cloud` 或远端服务）。
+- **桌面设置面板保留开关（`agent_gui.py`）**：端点不变时保存设置自动保留 `"replay_reasoning": true`，切换端点时自动清除。
+
+### 🧱 工程
+- 测试套件 **882 项全绿**，双跑与镜像环境（系统代理开 + 隔离 `MINGBIRD_HOME`）全过；新增 16 钉（`tests/test_issue9_tool_reasoning.py`，覆盖流式/非流式/JSON 回落往返、回环与严格布尔门禁、展示字段隔离、端点/模型/云端/Ollama 绑定、L1/L2/L3 压缩与 token 计费、问答收尾清空），出厂 prefill 钉严格守在 1319。
+
 ## v3.4.1 (2026-12-31)
 
 本地模型 Harness 深度进化 + 本地多模态 AI 工坊版——一方面围绕 2–9B 本地小模型在真实编辑、工具调用与 KV 缓存复用上的高频痛点做系统性补强,另一方面新增统一本地多模态服务层(`local_ai.py`)与双端 **AI 工坊**(桌面 GUI + WebUI),全面兼容本地部署的生图、生视频、TTS 语音合成、STT 语音转写、翻译与自定义工作流服务,支持**自由切换直接调用**与**文本 AI 作为大脑编排复杂工作流**双模式。测试 **866 项全绿**(838 + 28 新增,双跑与镜像环境验证)。
